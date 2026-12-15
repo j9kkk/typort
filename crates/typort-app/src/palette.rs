@@ -290,14 +290,14 @@ pub fn visible_window(item_count: usize, selected: usize, max_rows: usize) -> Ra
 }
 
 /// Interprets raw palette field text: a leading `>` always switches to command
-/// mode (and is stripped); once in command mode the field stays there.
-pub fn interpret_query(current_mode: PaletteMode, raw: &str) -> (PaletteMode, String) {
+/// mode (and is stripped for matching); otherwise the opened `base_mode` is
+/// kept. Because the raw field text (including `>`) is stored verbatim, erasing
+/// the prefix drops a quick-open palette back to file mode.
+pub fn interpret_query(base_mode: PaletteMode, raw: &str) -> (PaletteMode, String) {
     if let Some(rest) = raw.strip_prefix('>') {
         (PaletteMode::Commands, rest.to_owned())
-    } else if current_mode == PaletteMode::Commands {
-        (PaletteMode::Commands, raw.to_owned())
     } else {
-        (PaletteMode::Files, raw.to_owned())
+        (base_mode, raw.to_owned())
     }
 }
 
@@ -305,7 +305,16 @@ pub fn interpret_query(current_mode: PaletteMode, raw: &str) -> (PaletteMode, St
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteState {
     open: bool,
+    /// Mode the overlay was opened in (`Mod+P` files / `Mod+Shift+P` commands).
+    base_mode: PaletteMode,
+    /// Effective item family: `Commands` while a `>` prefix is present or when
+    /// opened in command mode.
     mode: PaletteMode,
+    /// Exact field text as typed / edited (including any leading `>`). Native
+    /// and IME edits address this string verbatim so byte/UTF-16 marked ranges
+    /// always agree with `target_text(TextInputTarget::Palette)`.
+    raw: String,
+    /// Matching query after stripping a leading `>` mode prefix.
     query: String,
     selected: usize,
     files: Vec<PaletteFile>,
@@ -322,7 +331,9 @@ impl PaletteState {
     pub fn new() -> Self {
         Self {
             open: false,
+            base_mode: PaletteMode::Files,
             mode: PaletteMode::Files,
+            raw: String::new(),
             query: String::new(),
             selected: 0,
             files: Vec::new(),
@@ -332,7 +343,9 @@ impl PaletteState {
     /// Opens the palette in `mode` with a fresh workspace file snapshot.
     pub fn open(&mut self, mode: PaletteMode, files: Vec<PaletteFile>) {
         self.open = true;
+        self.base_mode = mode;
         self.mode = mode;
+        self.raw.clear();
         self.query.clear();
         self.selected = 0;
         self.files = files;
@@ -341,6 +354,9 @@ impl PaletteState {
     /// Closes the palette and drops the transient query/snapshot.
     pub fn close(&mut self) {
         self.open = false;
+        self.base_mode = PaletteMode::Files;
+        self.mode = PaletteMode::Files;
+        self.raw.clear();
         self.query.clear();
         self.selected = 0;
         self.files.clear();
@@ -356,9 +372,10 @@ impl PaletteState {
         self.mode
     }
 
-    /// Current query after stripping any `>` mode prefix.
-    pub fn query(&self) -> &str {
-        &self.query
+    /// Exact field text (including any leading `>`); this is the string native
+    /// and IME input edits address.
+    pub fn field_text(&self) -> &str {
+        &self.raw
     }
 
     /// Selected row index in [`Self::visible_items`].
@@ -366,11 +383,13 @@ impl PaletteState {
         self.selected
     }
 
-    /// Raw field text change: applies [`interpret_query`] and resets selection.
+    /// Raw field text change: stores `raw` verbatim, applies
+    /// [`interpret_query`] against the opened base mode and resets selection.
     pub fn set_query(&mut self, raw: impl Into<String>) {
         let raw = raw.into();
-        let (mode, query) = interpret_query(self.mode, &raw);
+        let (mode, query) = interpret_query(self.base_mode, &raw);
         self.mode = mode;
+        self.raw = raw;
         self.query = query;
         self.selected = 0;
     }
@@ -493,10 +512,10 @@ pub fn render_palette(
     let focus_ring = hsla(theme.focus_ring);
     let focus_width = theme.focus_ring_width;
 
-    let (display, input_color) = if state.query().is_empty() {
+    let (display, input_color) = if state.field_text().is_empty() {
         (state.placeholder().to_owned(), hsla(theme.text_tertiary))
     } else {
-        (state.query().to_owned(), hsla(theme.text_primary))
+        (state.field_text().to_owned(), hsla(theme.text_primary))
     };
     let input = div()
         .id("palette-input-field")
@@ -841,21 +860,26 @@ mod tests {
         state.open(PaletteMode::Files, sample_files());
         assert!(state.is_open());
         assert_eq!(state.mode(), PaletteMode::Files);
-        assert_eq!(state.query(), "");
+        assert_eq!(state.query.as_str(), "");
         assert_eq!(state.selected(), 0);
         assert_eq!(state.empty_hint(), NO_FILES_HINT);
         assert_eq!(state.item_count(), 4);
 
         state.set_query("notes");
         assert_eq!(state.mode(), PaletteMode::Files);
-        assert_eq!(state.query(), "notes");
+        assert_eq!(state.query.as_str(), "notes");
         let items = state.visible_items();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label(), "notes/a.md");
 
         state.set_query(">主题");
         assert_eq!(state.mode(), PaletteMode::Commands);
-        assert_eq!(state.query(), "主题");
+        assert_eq!(
+            state.field_text(),
+            ">主题",
+            "field keeps the prefix verbatim"
+        );
+        assert_eq!(state.query.as_str(), "主题");
         assert_eq!(state.placeholder(), COMMANDS_PLACEHOLDER);
         assert_eq!(state.mode_label(), COMMANDS_MODE_LABEL);
         assert_eq!(
@@ -863,15 +887,28 @@ mod tests {
             vec![PaletteItem::Command(PaletteCommand::ToggleTheme)]
         );
 
-        state.set_query("");
-        assert_eq!(state.mode(), PaletteMode::Commands, "stays in command mode");
-        assert_eq!(state.query(), "");
+        // Erasing the sole `>` prefix falls back to the file mode it was
+        // opened in instead of trapping the palette in command mode.
+        state.set_query(">");
+        assert_eq!(state.mode(), PaletteMode::Commands);
+        assert_eq!(state.field_text(), ">");
+        assert_eq!(state.query.as_str(), "");
         assert_eq!(state.item_count(), 10);
-        assert_eq!(state.empty_hint(), NO_MATCHING_COMMANDS_HINT);
+        state.set_query("");
+        assert_eq!(
+            state.mode(),
+            PaletteMode::Files,
+            "removing the prefix returns to files"
+        );
+        assert_eq!(state.field_text(), "");
+        assert_eq!(state.query.as_str(), "");
+        assert_eq!(state.item_count(), 4);
+        assert_eq!(state.empty_hint(), NO_FILES_HINT);
 
         state.set_query("不存在");
+        assert_eq!(state.mode(), PaletteMode::Files);
         assert!(state.visible_items().is_empty());
-        assert_eq!(state.empty_hint(), NO_MATCHING_COMMANDS_HINT);
+        assert_eq!(state.empty_hint(), NO_MATCHING_FILES_HINT);
         assert_eq!(state.selected_item(), None);
     }
 
@@ -882,11 +919,71 @@ mod tests {
         assert_eq!(state.mode(), PaletteMode::Commands);
         assert_eq!(state.item_count(), 10);
         state.set_query(">保存");
-        assert_eq!(state.query(), "保存");
+        assert_eq!(state.field_text(), ">保存");
+        assert_eq!(state.query.as_str(), "保存");
         assert_eq!(
             state.visible_items(),
             vec![PaletteItem::Command(PaletteCommand::FileSave)]
         );
+        // Commands opened from Mod+Shift+P stay in command mode without `>`.
+        state.set_query("");
+        assert_eq!(state.mode(), PaletteMode::Commands);
+        assert_eq!(state.item_count(), 10);
+    }
+
+    #[test]
+    fn chevron_then_chinese_ime_edits_keep_field_byte_offsets_aligned() {
+        use crate::sidebar::{apply_query_utf16_edit, byte_to_utf16_in_str};
+
+        let mut state = PaletteState::new();
+        state.open(PaletteMode::Files, sample_files());
+        state.set_query(">");
+        assert_eq!(state.mode(), PaletteMode::Commands);
+        assert_eq!(state.field_text(), ">");
+        assert_eq!(state.query.as_str(), "");
+
+        // IME preedit 1: append `主` to the raw field text (target_text).
+        let (next, mark_start) = apply_query_utf16_edit(state.field_text(), None, None, "主");
+        assert_eq!((next.as_str(), mark_start), (">主", 1));
+        let marked = mark_start..mark_start + "主".len();
+        state.set_query(next);
+        assert_eq!(state.field_text(), ">主");
+        assert_eq!(state.query.as_str(), "主");
+
+        // Marked range resolves inside the exact field text (not the stripped
+        // query), so UTF-16 conversion never overruns or swallows a char.
+        assert_eq!(&state.field_text()[marked.clone()], "主");
+        assert_eq!(byte_to_utf16_in_str(state.field_text(), marked.start), 1);
+        assert_eq!(byte_to_utf16_in_str(state.field_text(), marked.end), 2);
+
+        // IME preedit 2 replaces the marked 主 with 主题.
+        let (next, mark_start) =
+            apply_query_utf16_edit(state.field_text(), None, Some(marked), "主题");
+        assert_eq!((next.as_str(), mark_start), (">主题", 1));
+        let marked = mark_start..mark_start + "主题".len();
+        state.set_query(next);
+        assert_eq!(state.field_text(), ">主题");
+        assert_eq!(state.query.as_str(), "主题");
+        assert_eq!(&state.field_text()[marked.clone()], "主题");
+        assert_eq!(byte_to_utf16_in_str(state.field_text(), marked.end), 3);
+
+        // Commit of the marked 主题 leaves the exact same field text.
+        let (next, mark_start) =
+            apply_query_utf16_edit(state.field_text(), None, Some(marked), "主题");
+        assert_eq!((next.as_str(), mark_start), (">主题", 1));
+        state.set_query(next);
+        assert_eq!(state.field_text(), ">主题");
+        assert_eq!(state.query.as_str(), "主题");
+        assert_eq!(state.mode(), PaletteMode::Commands);
+        assert_eq!(
+            state.visible_items(),
+            vec![PaletteItem::Command(PaletteCommand::ToggleTheme)]
+        );
+
+        // Backspacing the whole body and then `>` returns to file mode.
+        state.set_query(">");
+        state.set_query("");
+        assert_eq!(state.mode(), PaletteMode::Files);
     }
 
     #[test]
@@ -956,13 +1053,13 @@ mod tests {
         state.move_down();
         state.close();
         assert!(!state.is_open());
-        assert_eq!(state.query(), "");
+        assert_eq!(state.query.as_str(), "");
         assert_eq!(state.selected(), 0);
         assert!(state.visible_items().is_empty());
         assert_eq!(state.empty_hint(), NO_FILES_HINT);
 
         state.open(PaletteMode::Files, sample_files());
-        assert_eq!(state.query(), "");
+        assert_eq!(state.query.as_str(), "");
         assert_eq!(state.selected(), 0);
         assert_eq!(state.item_count(), 4);
     }

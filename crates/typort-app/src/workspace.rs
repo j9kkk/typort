@@ -185,7 +185,9 @@ impl WorkspaceState {
         self.error = None;
     }
 
-    /// Binds the state to a freshly loaded document.
+    /// Binds the state to a freshly loaded document. Writing modes reset with
+    /// the document outside Zen; while Zen is active the focus / typewriter
+    /// overlay is kept per the Zen contract (`保持专注/打字机叠加状态`).
     pub fn set_loaded(&mut self, path: PathBuf, line_ending: typort_core::LineEnding) {
         self.path = Some(path);
         self.display_name = display_name_or_default(self.path.as_deref());
@@ -193,8 +195,10 @@ impl WorkspaceState {
         self.dirty = false;
         self.mode = ViewMode::Live;
         self.stats_open = false;
-        self.focus_mode = false;
-        self.typewriter_mode = false;
+        if !self.zen_mode {
+            self.focus_mode = false;
+            self.typewriter_mode = false;
+        }
         self.error = None;
     }
 
@@ -208,13 +212,20 @@ impl WorkspaceState {
     }
 
     /// Resets to a blank untitled document (File → New) while keeping the
-    /// active light/dark theme and Zen mode.
+    /// active light/dark theme and Zen mode. Writing modes are kept while Zen
+    /// is active and reset otherwise.
     pub fn reset_untitled(&mut self) {
         let theme_mode = self.theme_mode;
         let zen_mode = self.zen_mode;
+        let focus_mode = self.focus_mode;
+        let typewriter_mode = self.typewriter_mode;
         *self = Self::new_untitled();
         self.theme_mode = theme_mode;
         self.zen_mode = zen_mode;
+        if zen_mode {
+            self.focus_mode = focus_mode;
+            self.typewriter_mode = typewriter_mode;
+        }
     }
 
     /// Updates the canvas view mode (driven by `EditorEvent::ModeChanged`).
@@ -352,6 +363,18 @@ pub const fn overlay_dismiss_target(
     }
 }
 
+/// Hooks the find bar onto a newly loaded document: an open bar recomputes
+/// matches against `new_text` and restarts at its first match (dropping the
+/// previous document's byte ranges); a closed bar is left untouched. Returns
+/// whether the bar was open and must have its highlights re-synced.
+pub fn refresh_find_for_document(find: &mut FindBarState, new_text: &str) -> bool {
+    if !find.is_open() {
+        return false;
+    }
+    find.reset_for_document(new_text);
+    true
+}
+
 /// Text field currently owning native/IME text input in the workspace view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextInputTarget {
@@ -386,6 +409,11 @@ pub struct WorkspaceView {
     text_input_target: TextInputTarget,
     text_marked: Option<(TextInputTarget, Range<usize>)>,
     find: FindBarState,
+    /// True while a find-bar replace is writing into the editor: the
+    /// `Changed` event emitted by that write must not recompute matches a
+    /// second time because the replace transaction already refreshed them
+    /// against the post-replace text.
+    find_refresh_suppressed: bool,
     find_focus: FindBarFocusHandles,
     palette: PaletteState,
     palette_focus: FocusHandle,
@@ -488,6 +516,7 @@ impl WorkspaceView {
             text_input_target: TextInputTarget::default(),
             text_marked: None,
             find: FindBarState::new(),
+            find_refresh_suppressed: false,
             find_focus,
             palette: PaletteState::new(),
             palette_focus,
@@ -613,10 +642,12 @@ impl WorkspaceView {
                     self.schedule_autosave(window, cx);
                 }
                 self.sync_sidebar_outline(cx);
-                if self.find.is_open() {
-                    // External edits (typing in the editor, undo/redo, replace)
-                    // recompute in-document matches and highlight ranges
-                    // without stealing the caret or scrolling on their own.
+                if self.find.is_open() && !self.find_refresh_suppressed {
+                    // External edits (typing in the editor, undo/redo) recompute
+                    // in-document matches and highlight ranges without stealing
+                    // the caret or scrolling on their own. Find-bar replaces
+                    // suppress this: they already refreshed the state once
+                    // against the post-replace text.
                     self.refresh_find_from_editor(false, cx);
                 }
                 cx.notify();
@@ -715,12 +746,17 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let theme = self.theme.clone();
+        let writing_modes = {
+            let editor = self.editor.read(cx);
+            (editor.focus_mode(), editor.typewriter_mode())
+        };
         let editor = Self::make_editor(&document.text, &theme, window, cx);
         self.install_editor(editor, window, cx);
         self.stats = Self::stats_for(&self.editor, cx);
         self.last_version = self.editor.read(cx).state().buffer().version();
         self.ime_marked = self.editor.read(cx).state().ime().is_marked();
         self.state.set_loaded(path.clone(), document.line_ending);
+        self.restore_zen_writing_modes(writing_modes, cx);
         self.cancel_autosave();
         self.text_marked = None;
         self.sidebar.set_active_file(Some(path));
@@ -728,6 +764,7 @@ impl WorkspaceView {
         if self.sidebar.workspace_root().is_none() {
             self.sidebar.show_single_file_outline();
         }
+        self.sync_find_for_document(cx);
         self.focus_editor(window, cx);
         self.sync_window_title(window);
         cx.notify();
@@ -735,20 +772,54 @@ impl WorkspaceView {
 
     fn new_untitled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let theme = self.theme.clone();
+        let writing_modes = {
+            let editor = self.editor.read(cx);
+            (editor.focus_mode(), editor.typewriter_mode())
+        };
         let editor = Self::make_editor("", &theme, window, cx);
         self.install_editor(editor, window, cx);
         self.stats = StatsSummary::default();
         self.last_version = self.editor.read(cx).state().buffer().version();
         self.ime_marked = self.editor.read(cx).state().ime().is_marked();
         self.state.reset_untitled();
+        self.restore_zen_writing_modes(writing_modes, cx);
         self.cancel_autosave();
         self.text_marked = None;
         self.sidebar.set_active_file(None);
         self.sidebar.on_viewport_byte(0);
         self.sidebar.set_outline(Vec::new());
+        self.sync_find_for_document(cx);
         self.focus_editor(window, cx);
         self.sync_window_title(window);
         cx.notify();
+    }
+
+    /// Re-applies the focus / typewriter overlay captured from the outgoing
+    /// editor onto the freshly created one while Zen mode kept it across a
+    /// document swap (outside Zen both flags reset with the document).
+    fn restore_zen_writing_modes(&mut self, modes: (bool, bool), cx: &mut Context<Self>) {
+        if !self.state.is_zen_mode() {
+            return;
+        }
+        let (focus_mode, typewriter_mode) = modes;
+        if !focus_mode && !typewriter_mode {
+            return;
+        }
+        self.state.set_writing_modes(focus_mode, typewriter_mode);
+        self.editor.update(cx, |editor, cx| {
+            editor.set_focus_mode(focus_mode, cx);
+            editor.set_typewriter_mode(typewriter_mode, cx);
+        });
+    }
+
+    /// Re-anchors the find bar to the freshly installed editor after a
+    /// document swap, dropping the previous document's byte ranges and
+    /// re-syncing highlights (a closed bar is left untouched).
+    fn sync_find_for_document(&mut self, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).state().text().to_owned();
+        if refresh_find_for_document(&mut self.find, &text) {
+            self.apply_find_highlights(false, cx);
+        }
     }
 
     fn open_from_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1228,7 +1299,7 @@ impl WorkspaceView {
             TextInputTarget::SidebarSearch => self.sidebar.query(),
             TextInputTarget::FindQuery => self.find.query(),
             TextInputTarget::FindReplace => self.find.replacement(),
-            TextInputTarget::Palette => self.palette.query(),
+            TextInputTarget::Palette => self.palette.field_text(),
         }
     }
 
@@ -1388,7 +1459,11 @@ impl WorkspaceView {
     /// through `EntityInputHandler::replace_text_in_range` (so undo, IME
     /// settle, `Changed` and autosave all behave like a normal edit). The
     /// replacement range / caret / next active match are computed on a
-    /// scratch `TextBuffer` with `typort_core::search::replace_match`.
+    /// scratch `TextBuffer` with `typort_core::search::replace_match`, which
+    /// re-validates the match list against the live editor text and refreshes
+    /// the post-replace state exactly once. The `Changed` event emitted by
+    /// the editor write is suppressed so it cannot recompute (and drift) the
+    /// active slot a second time.
     fn replace_current_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.find.is_open() {
             return;
@@ -1404,9 +1479,11 @@ impl WorkspaceView {
             let buffer = self.editor.read(cx).state().buffer();
             buffer.byte_to_utf16(edit.range.start)..buffer.byte_to_utf16(edit.range.end)
         };
+        self.find_refresh_suppressed = true;
         self.editor.update(cx, |editor, cx| {
             editor.replace_text_in_range(Some(range_utf16), &replacement, window, cx);
         });
+        self.find_refresh_suppressed = false;
         self.apply_find_highlights(true, cx);
         cx.notify();
     }
@@ -1414,6 +1491,9 @@ impl WorkspaceView {
     /// Replaces every match as one whole-document `replace_text_in_range`
     /// edit, using `typort_core::search::replace_all` on a scratch buffer to
     /// compute the new text and count. A single undo restores the original.
+    /// The post-replace match state is refreshed once by `replace_all`; the
+    /// `Changed` emitted by the editor write is suppressed so it cannot
+    /// recompute a second time.
     fn replace_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.find.is_open() {
             return;
@@ -1430,9 +1510,11 @@ impl WorkspaceView {
                     let buffer = self.editor.read(cx).state().buffer();
                     buffer.byte_to_utf16(buffer.len_bytes())
                 };
+                self.find_refresh_suppressed = true;
                 self.editor.update(cx, |editor, cx| {
                     editor.replace_text_in_range(Some(0..len_utf16), &new_text, window, cx);
                 });
+                self.find_refresh_suppressed = false;
                 self.apply_find_highlights(true, cx);
             }
         }
@@ -1978,6 +2060,8 @@ impl Render for WorkspaceView {
             div()
                 .flex()
                 .flex_1()
+                .w_full()
+                .h_full()
                 .min_h(px(0.0))
                 .min_w(px(0.0))
                 .justify_center()
@@ -2482,14 +2566,71 @@ mod tests {
 
         state.set_loaded(PathBuf::from("notes/a.md"), LineEnding::Lf);
         assert!(state.is_zen_mode(), "opening a document keeps Zen mode");
-        assert!(!state.focus_mode(), "document swap resets writing modes");
-        assert!(!state.typewriter_mode());
+        assert!(
+            state.focus_mode(),
+            "Zen keeps focus mode across document swaps"
+        );
+        assert!(
+            state.typewriter_mode(),
+            "Zen keeps typewriter mode across document swaps"
+        );
 
         state.set_writing_modes(false, true);
         state.reset_untitled();
         assert!(state.is_zen_mode(), "New keeps Zen mode");
         assert!(!state.focus_mode());
+        assert!(
+            state.typewriter_mode(),
+            "Zen keeps typewriter mode across File → New"
+        );
+
+        // Outside Zen the plain swap semantics stay: writing modes reset.
+        state.set_zen_mode(false);
+        state.set_writing_modes(true, true);
+        state.set_loaded(PathBuf::from("notes/b.md"), LineEnding::Lf);
+        assert!(!state.focus_mode());
         assert!(!state.typewriter_mode());
+
+        state.set_writing_modes(true, true);
+        state.reset_untitled();
+        assert!(!state.focus_mode());
+        assert!(!state.typewriter_mode());
+    }
+
+    #[test]
+    fn document_swap_reanchors_open_find_bar_and_drops_stale_offsets() {
+        let mut find = FindBarState::new();
+        find.open(false);
+        find.set_query("foo");
+        find.refresh("foo foo foo foo foo");
+        find.next();
+        find.next();
+        assert_eq!(find.count_label(), "3/5");
+        assert!(find.matches().iter().all(|m| m.range.end <= 19));
+
+        // Simulates `replace_with_document` swapping to a shorter document.
+        assert!(refresh_find_for_document(&mut find, "xx foo"));
+        assert_eq!(find.count_label(), "1/1");
+        assert_eq!(find.active_index(), Some(0));
+        assert_eq!(find.matches()[0].range, 3..6);
+        assert!(
+            find.matches().iter().all(|m| m.range.end <= 6),
+            "open bar holds no byte range from the previous document"
+        );
+
+        // `new_untitled` swaps to an empty buffer.
+        assert!(refresh_find_for_document(&mut find, ""));
+        assert!(find.matches().is_empty());
+        assert_eq!(find.active_index(), None);
+        assert_eq!(find.count_label(), "0/0");
+        assert!(find.is_open(), "the bar stays open on the new document");
+
+        // A closed bar keeps its remembered query and is not marked dirty.
+        let mut closed = FindBarState::new();
+        closed.set_query("foo");
+        assert!(!refresh_find_for_document(&mut closed, "foo foo"));
+        assert!(closed.matches().is_empty());
+        assert_eq!(closed.query(), "foo");
     }
 
     #[test]

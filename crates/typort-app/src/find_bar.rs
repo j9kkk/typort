@@ -200,6 +200,14 @@ impl FindBarState {
         self.recompute(text, None);
     }
 
+    /// Recomputes matches after a document swap: the active slot from the
+    /// previous document is dropped so the first match of `text` becomes
+    /// active and no stale byte range survives the switch.
+    pub fn reset_for_document(&mut self, text: &str) {
+        self.active = None;
+        self.recompute(text, None);
+    }
+
     fn recompute(&mut self, text: &str, prefer_from_byte: Option<usize>) {
         match find_all(text, &self.query, self.options()) {
             Ok(matches) => {
@@ -290,21 +298,31 @@ impl FindBarState {
     }
 
     /// Replaces the active match in `buffer` via
-    /// [`typort_core::search::replace_match`], then recomputes the matches
-    /// against the updated text. The new active match is the first one at or
-    /// after the end of the inserted replacement (wrapping to the first
-    /// match), so a replacement that itself contains the query text does not
-    /// trap the cursor on the inserted text.
+    /// [`typort_core::search::replace_match`].
+    ///
+    /// The active match is first re-validated against `buffer`'s live text
+    /// (so a stale match list captured before an external edit can never
+    /// address an invalid range), and the match list is refreshed exactly
+    /// once against the post-replace text. The new active match is the first
+    /// one at or after the end of the inserted replacement (wrapping to the
+    /// first match), so a replacement that itself contains the query text
+    /// does not trap the cursor on the inserted text.
     ///
     /// Returns `None` when nothing is active.
     pub fn replace_current(&mut self, buffer: &mut TextBuffer) -> Option<ReplaceEdit> {
+        // Re-derive matches from the live buffer text; the stored active
+        // slot is kept when it still exists in the refreshed list.
+        {
+            let text = buffer.text();
+            self.recompute(&text, None);
+        }
         let index = self.active?;
         let matched = self.matches.get(index)?.clone();
         let replacement = self.replacement.clone();
         replace_match(buffer, &matched, &replacement);
         let cursor = matched.range.start + replacement.len();
-        let text = buffer.text();
-        self.recompute(&text, Some(cursor));
+        let post = buffer.text();
+        self.recompute(&post, Some(cursor));
         Some(ReplaceEdit {
             range: matched.range,
             cursor,
@@ -646,10 +664,8 @@ pub fn render_find_bar(
         .id("typort-find-bar")
         .key_context(OVERLAY_CONTEXT)
         .occlude()
-        .absolute()
-        .top(px(spacing.sm))
-        .right(px(spacing.sm))
         .w(px(FIND_BAR_WIDTH))
+        .max_w_full()
         .flex()
         .flex_col()
         .gap(px(spacing.xs))
@@ -716,7 +732,19 @@ pub fn render_find_bar(
         );
     }
 
-    bar.into_any_element()
+    // Full-width inset row anchors the bar to the top-right of the editor
+    // area; the bar's `max_w_full()` width shrinks inside narrow canvases so
+    // the query field is never clipped by the column's `overflow_hidden()`.
+    div()
+        .id("typort-find-bar-layer")
+        .absolute()
+        .top(px(spacing.sm))
+        .left(px(spacing.sm))
+        .right(px(spacing.sm))
+        .flex()
+        .justify_end()
+        .child(bar)
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -989,5 +1017,117 @@ mod tests {
         assert_eq!(state.count_label(), "3/12");
         state.refresh("x");
         assert_eq!(state.count_label(), "1/1", "clamps active into smaller set");
+    }
+
+    #[test]
+    fn reset_for_document_drops_stale_offsets_and_restarts_at_first_match() {
+        let mut state = FindBarState::new();
+        state.open(false);
+        state.set_query("foo");
+        state.refresh("foo foo foo foo foo");
+        state.next();
+        state.next();
+        assert_eq!(state.count_label(), "3/5");
+
+        // Document swap: old byte ranges must vanish and active restarts.
+        state.reset_for_document("xx foo");
+        assert_eq!(state.total(), 1);
+        assert_eq!(state.active_index(), Some(0));
+        assert_eq!(state.count_label(), "1/1");
+        assert_eq!(state.matches()[0].range, 3..6);
+        assert!(
+            state
+                .matches()
+                .iter()
+                .all(|m| m.range.end <= "xx foo".len()),
+            "no stale range from the previous document"
+        );
+
+        // A new document without matches leaves the bar open at 0/0.
+        state.reset_for_document("nothing here");
+        assert!(state.matches().is_empty());
+        assert_eq!(state.active_index(), None);
+        assert_eq!(state.count_label(), "0/0");
+        assert_eq!(state.query(), "foo", "query survives the document swap");
+    }
+
+    #[test]
+    fn replace_current_revalidates_stale_matches_against_live_buffer() {
+        let mut state = FindBarState::new();
+        state.open(true);
+        state.set_query("foo");
+        state.set_replacement("baz");
+        state.refresh("foo foo");
+        assert_eq!(state.matches()[0].range, 0..3);
+
+        // The buffer was edited elsewhere: the stored range 0..3 no longer
+        // matches "foo". Revalidation must replace the real match instead of
+        // corrupting the first three bytes.
+        let mut buffer = text_buffer("bar foo");
+        let edit = state.replace_current(&mut buffer).expect("live match");
+        assert_eq!(edit.range, 4..7);
+        assert_eq!(buffer.text(), "bar baz");
+        assert_eq!(state.total(), 0);
+        assert_eq!(state.count_label(), "0/0");
+    }
+
+    #[test]
+    fn replace_current_tail_match_wraps_and_survives_external_refresh() {
+        let mut state = FindBarState::new();
+        state.open(true);
+        state.set_query("a");
+        state.set_replacement("x");
+        state.refresh("a b a");
+        assert_eq!(state.next(), Some(1));
+        assert_eq!(state.active_match().unwrap().range, 4..5);
+
+        let mut buffer = text_buffer("a b a");
+        let edit = state.replace_current(&mut buffer).expect("tail match");
+        assert_eq!(edit.range, 4..5);
+        assert_eq!(edit.cursor, 5);
+        assert_eq!(edit.next_active, Some(0), "wraps to the first match");
+        assert_eq!(buffer.text(), "a b x");
+        assert_eq!(state.active_index(), Some(0));
+        assert_eq!(state.count_label(), "1/1");
+
+        // Simulate `EditorEvent::Changed` refreshing after the replace: the
+        // active slot must not drift off the wrapped match.
+        let expected = state.active_match().unwrap().range.clone();
+        state.refresh(&buffer.text());
+        assert_eq!(state.active_index(), Some(0));
+        assert_eq!(state.active_match().unwrap().range, expected);
+        assert_eq!(expected, 0..1);
+    }
+
+    #[test]
+    fn replace_current_after_direct_editor_edit_advances_after_replacement() {
+        let mut state = FindBarState::new();
+        state.open(true);
+        state.set_query("a");
+        state.set_replacement("zz");
+        state.refresh("a a");
+        assert_eq!(state.active_index(), Some(0));
+
+        // Direct edit in the editor (a third match appended) refreshed the
+        // state through the regular Changed path.
+        let mut buffer = text_buffer("a a a");
+        state.refresh(&buffer.text());
+        assert_eq!(state.total(), 3);
+
+        let edit = state.replace_current(&mut buffer).expect("first match");
+        assert_eq!(edit.range, 0..1);
+        assert_eq!(edit.cursor, 2);
+        assert_eq!(buffer.text(), "zz a a");
+        assert_eq!(
+            state.active_match().unwrap().range,
+            3..4,
+            "active sits at the first match after the inserted replacement"
+        );
+        assert_eq!(state.count_label(), "1/2");
+
+        // External refresh after the replace keeps the same slot.
+        state.refresh(&buffer.text());
+        assert_eq!(state.active_match().unwrap().range, 3..4);
+        assert_eq!(state.count_label(), "1/2");
     }
 }
