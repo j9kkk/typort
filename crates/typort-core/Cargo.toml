@@ -1,0 +1,12 @@
+[package]
+name = "typort-core"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# M1-2 promotes `ropey` to a regular dependency when `buffer.rs` lands.
+ropey.workspace = true
