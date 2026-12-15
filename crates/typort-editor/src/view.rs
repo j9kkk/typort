@@ -13,9 +13,9 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
-    FocusHandle, Focusable, GlobalElementId, InspectorElementId, LayoutId, ListAlignment,
-    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, Subscription, Window, div, list, point, px, size,
+    EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId, LayoutId,
+    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, Subscription, Window, div, list, point, px, size,
 };
 use typort_core::{
     BlockKind, ByteOffset, DocumentAst, EditOp, InlineKind, InlineSpan, ProjectedBlock, Selection,
@@ -41,6 +41,17 @@ pub enum ViewMode {
     Live,
     /// Raw Markdown with line numbers and syntax coloring.
     Source,
+}
+
+/// Events emitted by [`EditorView`] so desktop shells can mirror document
+/// state (dirty flag, autosave schedule, mode chip, status-bar stats) without
+/// reaching into the view's internals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorEvent {
+    /// The buffer content, selection, caret or focus state changed.
+    Changed,
+    /// The canvas switched between Live Preview and Source mode.
+    ModeChanged(ViewMode),
 }
 
 /// Scroll position retained across mode switches, keyed by document byte
@@ -822,6 +833,7 @@ impl EditorView {
 
     pub(crate) fn after_edit(&mut self, cx: &mut Context<Self>) {
         self.sync_lists();
+        cx.emit(EditorEvent::Changed);
         cx.notify();
     }
 
@@ -1174,6 +1186,7 @@ impl EditorView {
             }
         }
         self.layout_cache.clear();
+        cx.emit(EditorEvent::ModeChanged(to));
         cx.notify();
     }
 
@@ -1359,6 +1372,8 @@ impl Focusable for EditorView {
         self.focus_handle.clone()
     }
 }
+
+impl EventEmitter<EditorEvent> for EditorView {}
 
 fn line_for_display(
     row: &RowGeometry,

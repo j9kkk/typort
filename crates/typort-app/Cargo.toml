@@ -17,9 +17,13 @@ name = "typort"
 path = "src/main.rs"
 
 [dependencies]
+# GPUI view types (Entity/Context/Render/actions/menus) used by the desktop shell.
+gpui.workspace = true
 # GPUI's Linux backend only registers Wayland/X11 compositors when the
 # corresponding features are on, and macOS text shaping needs `font-kit`.
 gpui_platform = { workspace = true, features = ["wayland", "x11", "font-kit"] }
+# Native Open / Save As file dialogs.
+rfd.workspace = true
 typort-core.workspace = true
 typort-editor.workspace = true
 typort-theme.workspace = true
