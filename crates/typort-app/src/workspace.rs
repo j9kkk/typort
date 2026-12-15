@@ -1,13 +1,16 @@
-//! The Typort workspace shell: minimal titlebar + left sidebar + editor canvas
-//! + status bar.
+//! The Typort workspace shell (minimal titlebar, left sidebar, editor canvas,
+//! status bar) plus the M2 overlays (floating find/replace bar, single
+//! quick-open / command palette layer) and Zen mode which hides every chrome
+//! layer around the centered editor canvas.
 //!
 //! Owns the pure [`WorkspaceState`], the [`EditorView`] entity, the left
 //! [`SidebarState`] (file tree / outline / workspace search), live
 //! [`StatsSummary`] counters, autosave debounce scheduling and the file/action
 //! handlers (New / Open / Save / Save As / Toggle Sidebar / Open Folder /
-//! Workspace Search). File dialogs and atomic disk I/O live in
-//! [`crate::file_ops`]; sidebar, titlebar and statusbar rendering live in their
-//! own modules so every visual token comes from [`ThemeTokens`].
+//! Workspace Search / Find & Replace / Quick Open / Command Palette / Zen).
+//! File dialogs and atomic disk I/O live in [`crate::file_ops`]; sidebar,
+//! titlebar, statusbar, find bar and palette rendering live in their own
+//! modules so every visual token comes from [`ThemeTokens`].
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -15,22 +18,24 @@ use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClickEvent, Context, Entity, EntityInputHandler, FocusHandle, FontFallbacks,
-    FontWeight, Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, Rgba, Subscription, UTF16Selection, Window, div, font, px,
-    size,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, EntityInputHandler, FocusHandle,
+    FontFallbacks, FontWeight, Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Rgba, Subscription, UTF16Selection,
+    Window, div, font, px, size,
 };
 use typort_core::{FileDocument, LineEnding, TextBuffer};
 use typort_editor::{EditorEvent, EditorState, EditorView, ToggleSourceMode, ViewMode};
 use typort_theme::{Color, ThemeMode, ThemeTokens};
 
 use crate::file_ops::{self, AutoSaveTimer, StartupDocument};
+use crate::find_bar::{self, FindBarFocusHandles, FindBarState};
+use crate::palette::{self, PaletteCommand, PaletteFile, PaletteItem, PaletteMode, PaletteState};
 use crate::sidebar::{self, FileViewMode, SidebarFocusHandles, SidebarState, SidebarTab};
 use crate::statusbar::{self, StatsSummary, StatusbarFocusHandles, StatusbarModel};
 use crate::titlebar::{self, TitlebarModel, TitlebarPlatform};
 use crate::{
-    FileNew, FileOpen, FileSave, FileSaveAs, OpenFolder, ToggleSidebar, ToggleTheme,
-    WorkspaceSearch,
+    CommandPalette, DismissOverlay, FileNew, FileOpen, FileSave, FileSaveAs, OpenFind, OpenFolder,
+    OpenReplace, QuickOpen, ToggleSidebar, ToggleTheme, ToggleZenMode, WorkspaceSearch,
 };
 
 /// Application name used in OS window titles and menus.
@@ -40,6 +45,12 @@ pub const APP_NAME: &str = "Typort";
 /// controls (status bar buttons, titlebar chip) temporarily own focus. The
 /// editor canvas nests its own `TyportEditor` context inside this one.
 pub const WORKSPACE_CONTEXT: &str = "TyportWorkspace";
+
+/// Key context attached to the overlay containers (find bar, palette) so
+/// `DismissOverlay` (`Esc`) is only bound there; when focus sits elsewhere
+/// (e.g. the editor or Zen mode alone) the workspace root key listener runs
+/// the same dismissal priority.
+pub const OVERLAY_CONTEXT: &str = "TyportOverlay";
 
 /// File name shown before the document is bound to a path.
 pub const DEFAULT_FILE_NAME: &str = "Untitled.md";
@@ -59,6 +70,7 @@ pub struct WorkspaceState {
     stats_open: bool,
     focus_mode: bool,
     typewriter_mode: bool,
+    zen_mode: bool,
     error: Option<String>,
 }
 
@@ -81,6 +93,7 @@ impl WorkspaceState {
             stats_open: false,
             focus_mode: false,
             typewriter_mode: false,
+            zen_mode: false,
             error: None,
         }
     }
@@ -137,6 +150,18 @@ impl WorkspaceState {
         self.typewriter_mode
     }
 
+    /// Whether Zen mode hid the titlebar, sidebar and status bar.
+    pub fn is_zen_mode(&self) -> bool {
+        self.zen_mode
+    }
+
+    /// Sets Zen mode explicitly (used by the toggle action and `Esc`
+    /// dismissal); focus/typewriter flags and the sidebar's own visibility are
+    /// left untouched.
+    pub fn set_zen_mode(&mut self, enabled: bool) {
+        self.zen_mode = enabled;
+    }
+
     /// Mirrors the editor's writing-mode flags (shown as a compact status-bar
     /// badge while active).
     pub fn set_writing_modes(&mut self, focus_mode: bool, typewriter_mode: bool) {
@@ -183,11 +208,13 @@ impl WorkspaceState {
     }
 
     /// Resets to a blank untitled document (File → New) while keeping the
-    /// active light/dark theme.
+    /// active light/dark theme and Zen mode.
     pub fn reset_untitled(&mut self) {
         let theme_mode = self.theme_mode;
+        let zen_mode = self.zen_mode;
         *self = Self::new_untitled();
         self.theme_mode = theme_mode;
+        self.zen_mode = zen_mode;
     }
 
     /// Updates the canvas view mode (driven by `EditorEvent::ModeChanged`).
@@ -274,6 +301,71 @@ struct SidebarDrag {
     start_x: f32,
 }
 
+/// Visibility of the three shell layers surrounding the editor canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChromeVisibility {
+    /// Custom titlebar (filename, mode chip, window controls).
+    pub titlebar: bool,
+    /// Left sidebar panel.
+    pub sidebar: bool,
+    /// Bottom status bar.
+    pub statusbar: bool,
+}
+
+/// Computes shell visibility. Zen mode hides every chrome layer; the sidebar's
+/// own expanded/collapsed flag is never mutated, so leaving Zen restores
+/// exactly what was visible before entering it.
+pub fn chrome_visibility(zen_mode: bool, sidebar_visible: bool) -> ChromeVisibility {
+    ChromeVisibility {
+        titlebar: titlebar::titlebar_visible(zen_mode),
+        sidebar: !zen_mode && sidebar_visible,
+        statusbar: !zen_mode,
+    }
+}
+
+/// Overlay closed by the next `DismissOverlay` (`Esc`) press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayDismiss {
+    /// Single topmost quick-open / command palette layer.
+    CommandPalette,
+    /// Floating find/replace bar.
+    FindBar,
+    /// Leave Zen mode (last in the priority chain).
+    ZenMode,
+}
+
+/// Dismissal priority for `Esc` and the `DismissOverlay` action:
+/// command palette → find bar → Zen mode.
+pub const fn overlay_dismiss_target(
+    palette_open: bool,
+    find_open: bool,
+    zen_mode: bool,
+) -> Option<OverlayDismiss> {
+    if palette_open {
+        Some(OverlayDismiss::CommandPalette)
+    } else if find_open {
+        Some(OverlayDismiss::FindBar)
+    } else if zen_mode {
+        Some(OverlayDismiss::ZenMode)
+    } else {
+        None
+    }
+}
+
+/// Text field currently owning native/IME text input in the workspace view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextInputTarget {
+    /// Sidebar workspace-search field (default).
+    #[default]
+    SidebarSearch,
+    /// Find bar query field.
+    FindQuery,
+    /// Find bar replacement field.
+    FindReplace,
+    /// Quick-open / command palette field.
+    Palette,
+}
+
 /// GPUI view hosting the titlebar, left sidebar, editor canvas and status bar.
 pub struct WorkspaceView {
     state: WorkspaceState,
@@ -291,7 +383,13 @@ pub struct WorkspaceView {
     sidebar: SidebarState,
     sidebar_focus: SidebarFocusHandles,
     sidebar_drag: Option<SidebarDrag>,
-    search_marked: Option<Range<usize>>,
+    text_input_target: TextInputTarget,
+    text_marked: Option<(TextInputTarget, Range<usize>)>,
+    find: FindBarState,
+    find_focus: FindBarFocusHandles,
+    palette: PaletteState,
+    palette_focus: FocusHandle,
+    zen_restore_sidebar: Option<bool>,
     statusbar_focus: StatusbarFocusHandles,
     titlebar_platform: TitlebarPlatform,
 }
@@ -357,6 +455,20 @@ impl WorkspaceView {
             stats_toggle: cx.focus_handle(),
         };
 
+        let find_focus = FindBarFocusHandles {
+            query: cx.focus_handle(),
+            replace: cx.focus_handle(),
+            prev: cx.focus_handle(),
+            next: cx.focus_handle(),
+            case_toggle: cx.focus_handle(),
+            word_toggle: cx.focus_handle(),
+            regex_toggle: cx.focus_handle(),
+            replace_one: cx.focus_handle(),
+            replace_all: cx.focus_handle(),
+            close: cx.focus_handle(),
+        };
+        let palette_focus = cx.focus_handle();
+
         let view = Self {
             state,
             editor,
@@ -373,7 +485,13 @@ impl WorkspaceView {
             sidebar,
             sidebar_focus,
             sidebar_drag: None,
-            search_marked: None,
+            text_input_target: TextInputTarget::default(),
+            text_marked: None,
+            find: FindBarState::new(),
+            find_focus,
+            palette: PaletteState::new(),
+            palette_focus,
+            zen_restore_sidebar: None,
             statusbar_focus,
             titlebar_platform: TitlebarPlatform::current(),
         };
@@ -495,6 +613,12 @@ impl WorkspaceView {
                     self.schedule_autosave(window, cx);
                 }
                 self.sync_sidebar_outline(cx);
+                if self.find.is_open() {
+                    // External edits (typing in the editor, undo/redo, replace)
+                    // recompute in-document matches and highlight ranges
+                    // without stealing the caret or scrolling on their own.
+                    self.refresh_find_from_editor(false, cx);
+                }
                 cx.notify();
             }
             EditorEvent::ModeChanged(mode) => {
@@ -598,7 +722,7 @@ impl WorkspaceView {
         self.ime_marked = self.editor.read(cx).state().ime().is_marked();
         self.state.set_loaded(path.clone(), document.line_ending);
         self.cancel_autosave();
-        self.search_marked = None;
+        self.text_marked = None;
         self.sidebar.set_active_file(Some(path));
         self.sync_sidebar_outline(cx);
         if self.sidebar.workspace_root().is_none() {
@@ -618,7 +742,7 @@ impl WorkspaceView {
         self.ime_marked = self.editor.read(cx).state().ime().is_marked();
         self.state.reset_untitled();
         self.cancel_autosave();
-        self.search_marked = None;
+        self.text_marked = None;
         self.sidebar.set_active_file(None);
         self.sidebar.on_viewport_byte(0);
         self.sidebar.set_outline(Vec::new());
@@ -812,9 +936,14 @@ impl WorkspaceView {
     // ---------------------------------------------------------------------
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Sidebar chrome is hidden in Zen mode; ignore the shortcut so the
+        // pre-Zen visibility flag stays authoritative until exit.
+        if self.state.is_zen_mode() {
+            return;
+        }
         let visible = self.sidebar.toggle_visible();
         if !visible {
-            self.search_marked = None;
+            self.text_marked = None;
             self.focus_editor(window, cx);
         }
         cx.notify();
@@ -860,9 +989,11 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.is_zen_mode() {
+            return;
+        }
         self.sidebar.focus_search();
-        window.focus(&self.sidebar_focus.search_input, cx);
-        cx.notify();
+        self.focus_text_input(TextInputTarget::SidebarSearch, window, cx);
     }
 
     fn on_toggle_sidebar_clicked(
@@ -883,7 +1014,7 @@ impl WorkspaceView {
     ) {
         self.sidebar.select_tab(tab);
         match tab {
-            SidebarTab::Search => window.focus(&self.sidebar_focus.search_input, cx),
+            SidebarTab::Search => self.focus_text_input(TextInputTarget::SidebarSearch, window, cx),
             _ => self.focus_editor(window, cx),
         }
         cx.notify();
@@ -966,8 +1097,7 @@ impl WorkspaceView {
     }
 
     pub(crate) fn on_sidebar_search_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.sidebar_focus.search_input, cx);
-        cx.notify();
+        self.focus_text_input(TextInputTarget::SidebarSearch, window, cx);
     }
 
     pub(crate) fn on_sidebar_search_key_down(
@@ -979,6 +1109,8 @@ impl WorkspaceView {
         match event.keystroke.key.as_str() {
             "escape" => {
                 cx.stop_propagation();
+                self.text_input_target = TextInputTarget::SidebarSearch;
+                self.text_marked = None;
                 self.focus_editor(window, cx);
                 cx.notify();
             }
@@ -991,8 +1123,9 @@ impl WorkspaceView {
             }
             "backspace" => {
                 cx.stop_propagation();
+                self.text_input_target = TextInputTarget::SidebarSearch;
+                self.text_marked = None;
                 let mut query = self.sidebar.query().to_owned();
-                self.search_marked = None;
                 if query.pop().is_some() {
                     self.sidebar.set_query(query);
                     window.notify_text_input_changed(&self.sidebar_focus.search_input);
@@ -1082,6 +1215,564 @@ impl WorkspaceView {
             cx.notify();
         }
     }
+
+    // ---------------------------------------------------------------------
+    // M2-4: find/replace bar, quick-open / command palette, Zen mode and
+    // overlay dismissal. Text input for every field (sidebar search, find
+    // query/replace, palette) funnels through `EntityInputHandler` below,
+    // selecting its text via `text_input_target`.
+    // ---------------------------------------------------------------------
+
+    fn target_text(&self, target: TextInputTarget) -> &str {
+        match target {
+            TextInputTarget::SidebarSearch => self.sidebar.query(),
+            TextInputTarget::FindQuery => self.find.query(),
+            TextInputTarget::FindReplace => self.find.replacement(),
+            TextInputTarget::Palette => self.palette.query(),
+        }
+    }
+
+    fn target_focus(&self, target: TextInputTarget) -> FocusHandle {
+        match target {
+            TextInputTarget::SidebarSearch => self.sidebar_focus.search_input.clone(),
+            TextInputTarget::FindQuery => self.find_focus.query.clone(),
+            TextInputTarget::FindReplace => self.find_focus.replace.clone(),
+            TextInputTarget::Palette => self.palette_focus.clone(),
+        }
+    }
+
+    fn active_marked_range(&self) -> Option<Range<usize>> {
+        self.text_marked
+            .as_ref()
+            .and_then(|(target, range)| (*target == self.text_input_target).then(|| range.clone()))
+    }
+
+    /// Focuses one of the workspace text fields and makes it the native/IME
+    /// input target.
+    fn focus_text_input(
+        &mut self,
+        target: TextInputTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.text_input_target = target;
+        self.text_marked = None;
+        let focus = self.target_focus(target);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Applies new text to `target`'s field and runs its side effects (search
+    /// refresh + editor highlight sync for the find query, workspace search
+    /// for the sidebar). Callers clear or set `text_marked` themselves.
+    fn set_target_text(
+        &mut self,
+        target: TextInputTarget,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.text_input_target = target;
+        match target {
+            TextInputTarget::SidebarSearch => {
+                self.sidebar.set_query(text);
+                window.notify_text_input_changed(&self.sidebar_focus.search_input);
+            }
+            TextInputTarget::FindQuery => {
+                self.find.set_query(text);
+                self.refresh_find_from_editor(true, cx);
+                window.notify_text_input_changed(&self.find_focus.query);
+            }
+            TextInputTarget::FindReplace => {
+                self.find.set_replacement(text);
+                window.notify_text_input_changed(&self.find_focus.replace);
+            }
+            TextInputTarget::Palette => {
+                self.palette.set_query(text);
+                window.notify_text_input_changed(&self.palette_focus);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Backspace fallback for fields whose key event is not translated into
+    /// `replace_text_in_range` by the platform: pops the last Unicode char.
+    fn pop_target_char(
+        &mut self,
+        target: TextInputTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.text_input_target = target;
+        self.text_marked = None;
+        let mut text = self.target_text(target).to_owned();
+        if text.pop().is_some() {
+            self.set_target_text(target, text, window, cx);
+        } else {
+            let focus = self.target_focus(target);
+            window.notify_text_input_changed(&focus);
+            cx.notify();
+        }
+    }
+
+    /// Pushes the find state's current matches + active index into the
+    /// editor's search highlights and optionally scrolls/selects the active
+    /// match.
+    fn apply_find_highlights(&mut self, scroll: bool, cx: &mut Context<Self>) {
+        let matches = self.find.matches().to_vec();
+        let active = self.find.active_index();
+        self.editor.update(cx, |editor, cx| {
+            editor.set_search_highlights(matches, active, cx)
+        });
+        if scroll && let Some(offset) = self.find.active_match().map(|m| m.range.start) {
+            self.editor
+                .update(cx, |editor, cx| editor.scroll_to_byte(offset, true, cx));
+        }
+    }
+
+    /// Recomputes find matches from the editor's current text and syncs
+    /// highlights (scrolling to the active match when `scroll` is set).
+    fn refresh_find_from_editor(&mut self, scroll: bool, cx: &mut Context<Self>) {
+        if !self.find.is_open() {
+            return;
+        }
+        let text = self.editor.read(cx).state().text().to_owned();
+        self.find.refresh(&text);
+        self.apply_find_highlights(scroll, cx);
+    }
+
+    fn open_find_bar(&mut self, with_replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // The palette sits above the find bar; opening find closes it so the
+        // query field is reachable.
+        self.palette.close();
+        let (text, selection) = {
+            let state = self.editor.read(cx).state();
+            (state.text().to_owned(), state.selection().range())
+        };
+        if let Some(seed) = find_bar::selection_query(&text, selection) {
+            self.find.set_query(seed);
+        }
+        self.find.open(with_replace);
+        self.text_input_target = TextInputTarget::FindQuery;
+        self.text_marked = None;
+        let focus = self.find_focus.query.clone();
+        window.focus(&focus, cx);
+        self.refresh_find_from_editor(true, cx);
+        cx.notify();
+    }
+
+    fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.close();
+        self.text_marked = None;
+        self.editor.update(cx, |editor, cx| {
+            editor.set_search_highlights(Vec::new(), None, cx)
+        });
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    fn find_jump(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if !self.find.is_open() {
+            return;
+        }
+        if forward {
+            self.find.next();
+        } else {
+            self.find.prev();
+        }
+        self.apply_find_highlights(true, cx);
+        cx.notify();
+    }
+
+    /// Replaces the active match in the real editor by routing the edit
+    /// through `EntityInputHandler::replace_text_in_range` (so undo, IME
+    /// settle, `Changed` and autosave all behave like a normal edit). The
+    /// replacement range / caret / next active match are computed on a
+    /// scratch `TextBuffer` with `typort_core::search::replace_match`.
+    fn replace_current_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find.is_open() {
+            return;
+        }
+        let text = self.editor.read(cx).state().text().to_owned();
+        let mut scratch = TextBuffer::from_str(&text);
+        let Some(edit) = self.find.replace_current(&mut scratch) else {
+            cx.notify();
+            return;
+        };
+        let replacement = self.find.replacement().to_owned();
+        let range_utf16 = {
+            let buffer = self.editor.read(cx).state().buffer();
+            buffer.byte_to_utf16(edit.range.start)..buffer.byte_to_utf16(edit.range.end)
+        };
+        self.editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(Some(range_utf16), &replacement, window, cx);
+        });
+        self.apply_find_highlights(true, cx);
+        cx.notify();
+    }
+
+    /// Replaces every match as one whole-document `replace_text_in_range`
+    /// edit, using `typort_core::search::replace_all` on a scratch buffer to
+    /// compute the new text and count. A single undo restores the original.
+    fn replace_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find.is_open() {
+            return;
+        }
+        let text = self.editor.read(cx).state().text().to_owned();
+        let mut scratch = TextBuffer::from_str(&text);
+        match self.find.replace_all(&mut scratch) {
+            Ok(0) | Err(_) => {
+                self.apply_find_highlights(false, cx);
+            }
+            Ok(_) => {
+                let new_text = scratch.text();
+                let len_utf16 = {
+                    let buffer = self.editor.read(cx).state().buffer();
+                    buffer.byte_to_utf16(buffer.len_bytes())
+                };
+                self.editor.update(cx, |editor, cx| {
+                    editor.replace_text_in_range(Some(0..len_utf16), &new_text, window, cx);
+                });
+                self.apply_find_highlights(true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_find_query_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_text_input(TextInputTarget::FindQuery, window, cx);
+    }
+
+    pub(crate) fn on_find_replace_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_text_input(TextInputTarget::FindReplace, window, cx);
+    }
+
+    pub(crate) fn on_find_query_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "enter" => {
+                cx.stop_propagation();
+                let forward = !event.keystroke.modifiers.shift;
+                self.find_jump(forward, cx);
+            }
+            "backspace" => {
+                cx.stop_propagation();
+                self.pop_target_char(TextInputTarget::FindQuery, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn on_find_replace_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "enter" => {
+                cx.stop_propagation();
+                self.replace_current_match(window, cx);
+            }
+            "backspace" => {
+                cx.stop_propagation();
+                self.pop_target_char(TextInputTarget::FindReplace, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn on_find_prev_clicked(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.find_jump(false, cx);
+    }
+
+    pub(crate) fn on_find_next_clicked(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.find_jump(true, cx);
+    }
+
+    pub(crate) fn on_find_case_toggled(&mut self, cx: &mut Context<Self>) {
+        self.find.toggle_case_sensitive();
+        self.refresh_find_from_editor(true, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_find_word_toggled(&mut self, cx: &mut Context<Self>) {
+        self.find.toggle_whole_word();
+        self.refresh_find_from_editor(true, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_find_regex_toggled(&mut self, cx: &mut Context<Self>) {
+        self.find.toggle_regex();
+        self.refresh_find_from_editor(true, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_find_replace_one_clicked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_current_match(window, cx);
+    }
+
+    pub(crate) fn on_find_replace_all_clicked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_all_matches(window, cx);
+    }
+
+    pub(crate) fn on_find_close_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_find_bar(window, cx);
+    }
+
+    fn palette_files(&self) -> Vec<PaletteFile> {
+        let root = self.sidebar.workspace_root();
+        self.sidebar
+            .markdown_files()
+            .into_iter()
+            .map(|path| {
+                let relative = sidebar::workspace_display_path(root, &path);
+                PaletteFile::new(path, relative)
+            })
+            .collect()
+    }
+
+    fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.palette_files();
+        self.palette.open(mode, files);
+        self.text_input_target = TextInputTarget::Palette;
+        self.text_marked = None;
+        let focus = self.palette_focus.clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette.close();
+        self.text_marked = None;
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    fn run_palette_command(
+        &mut self,
+        command: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            PaletteCommand::ToggleSourceMode => self.toggle_source_mode(window, cx),
+            PaletteCommand::ToggleFocusMode => {
+                self.editor
+                    .update(cx, |editor, cx| editor.toggle_focus_mode(cx));
+            }
+            PaletteCommand::ToggleTypewriterMode => {
+                self.editor
+                    .update(cx, |editor, cx| editor.toggle_typewriter_mode(cx));
+            }
+            PaletteCommand::ToggleZenMode => self.toggle_zen_mode(window, cx),
+            PaletteCommand::ToggleSidebar => self.toggle_sidebar(window, cx),
+            PaletteCommand::ToggleTheme => self.toggle_theme(cx),
+            PaletteCommand::FileNew => self.new_untitled(window, cx),
+            PaletteCommand::FileOpen => self.open_from_dialog(window, cx),
+            PaletteCommand::OpenFolder => self.open_folder_dialog(window, cx),
+            PaletteCommand::FileSave => self.save_current(window, cx),
+        }
+        cx.notify();
+    }
+
+    fn execute_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.palette.selected_item() else {
+            return;
+        };
+        self.palette.close();
+        self.text_marked = None;
+        self.focus_editor(window, cx);
+        match item {
+            PaletteItem::File(file) => {
+                let _ = self.open_path(file.path, window, cx);
+            }
+            PaletteItem::Command(command) => self.run_palette_command(command, window, cx),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_palette_input_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_text_input(TextInputTarget::Palette, window, cx);
+    }
+
+    pub(crate) fn on_palette_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "enter" => {
+                cx.stop_propagation();
+                self.execute_palette_selection(window, cx);
+            }
+            "up" => {
+                cx.stop_propagation();
+                self.palette.move_up();
+                cx.notify();
+            }
+            "down" => {
+                cx.stop_propagation();
+                self.palette.move_down();
+                cx.notify();
+            }
+            "backspace" => {
+                cx.stop_propagation();
+                self.pop_target_char(TextInputTarget::Palette, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn on_palette_item_clicked(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette.select(index);
+        self.execute_palette_selection(window, cx);
+    }
+
+    pub(crate) fn on_palette_backdrop_clicked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_palette(window, cx);
+    }
+
+    fn toggle_zen_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let enable = !self.state.is_zen_mode();
+        self.apply_zen_mode(enable);
+        if !self.palette.is_open() && !self.find.is_open() {
+            // Focus may have been sitting on a chrome control that Zen just
+            // hid; return it to the canvas unless an overlay kept its field.
+            self.focus_editor(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Enters/leaves Zen mode, snapshotting the sidebar's expanded flag on
+    /// entry and restoring it exactly on exit (even if a workspace change
+    /// expanded the hidden sidebar while Zen was active).
+    fn apply_zen_mode(&mut self, enable: bool) {
+        if enable == self.state.is_zen_mode() {
+            return;
+        }
+        if enable {
+            self.zen_restore_sidebar = Some(self.sidebar.is_visible());
+            // No sidebar is painted while Zen is active, so drop any in-flight
+            // width drag rather than leaving its overlay instructions alive.
+            self.sidebar_drag = None;
+        } else if let Some(visible) = self.zen_restore_sidebar.take() {
+            self.sidebar.set_visible(visible);
+        }
+        self.state.set_zen_mode(enable);
+    }
+
+    fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = overlay_dismiss_target(
+            self.palette.is_open(),
+            self.find.is_open(),
+            self.state.is_zen_mode(),
+        ) {
+            self.apply_overlay_dismiss(target, window, cx);
+        }
+    }
+
+    fn apply_overlay_dismiss(
+        &mut self,
+        target: OverlayDismiss,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            OverlayDismiss::CommandPalette => self.close_palette(window, cx),
+            OverlayDismiss::FindBar => self.close_find_bar(window, cx),
+            OverlayDismiss::ZenMode => {
+                self.apply_zen_mode(false);
+                self.focus_editor(window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Root bubble-phase fallback for `Esc` when the focused node is not inside
+    /// an overlay container (editor/menu/Zen-only focus). Deeper handlers
+    /// (editor context menu, sidebar search field) stop propagation first so
+    /// they keep priority within their own scope.
+    fn on_workspace_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key != "escape" {
+            return;
+        }
+        let Some(target) = overlay_dismiss_target(
+            self.palette.is_open(),
+            self.find.is_open(),
+            self.state.is_zen_mode(),
+        ) else {
+            return;
+        };
+        cx.stop_propagation();
+        self.apply_overlay_dismiss(target, window, cx);
+    }
+
+    fn on_open_find(&mut self, _: &OpenFind, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find_bar(false, window, cx);
+    }
+
+    fn on_open_replace(&mut self, _: &OpenReplace, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find_bar(true, window, cx);
+    }
+
+    fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(PaletteMode::Files, window, cx);
+    }
+
+    fn on_command_palette(
+        &mut self,
+        _: &CommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_palette(PaletteMode::Commands, window, cx);
+    }
+
+    fn on_toggle_zen_mode(
+        &mut self,
+        _: &ToggleZenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_zen_mode(window, cx);
+    }
+
+    fn on_dismiss_overlay(
+        &mut self,
+        _: &DismissOverlay,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_overlay(window, cx);
+    }
 }
 
 impl EntityInputHandler for WorkspaceView {
@@ -1092,7 +1783,10 @@ impl EntityInputHandler for WorkspaceView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let (text, actual) = sidebar::query_text_for_utf16_range(self.sidebar.query(), range_utf16);
+        let (text, actual) = sidebar::query_text_for_utf16_range(
+            self.target_text(self.text_input_target),
+            range_utf16,
+        );
         *adjusted_range = Some(actual);
         Some(text)
     }
@@ -1103,7 +1797,10 @@ impl EntityInputHandler for WorkspaceView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let end = self.sidebar.query().encode_utf16().count();
+        let end = self
+            .target_text(self.text_input_target)
+            .encode_utf16()
+            .count();
         Some(UTF16Selection {
             range: end..end,
             reversed: false,
@@ -1115,16 +1812,17 @@ impl EntityInputHandler for WorkspaceView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        let marked = self.search_marked.as_ref()?;
-        let query = self.sidebar.query();
-        let start = sidebar::byte_to_utf16_in_str(query, marked.start.min(query.len()));
-        let end = sidebar::byte_to_utf16_in_str(query, marked.end.min(query.len())).max(start);
+        let marked = self.active_marked_range()?;
+        let text = self.target_text(self.text_input_target);
+        let start = sidebar::byte_to_utf16_in_str(text, marked.start.min(text.len()));
+        let end = sidebar::byte_to_utf16_in_str(text, marked.end.min(text.len())).max(start);
         Some(start..end)
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_marked = None;
-        window.notify_text_input_changed(&self.sidebar_focus.search_input);
+        self.text_marked = None;
+        let focus = self.target_focus(self.text_input_target);
+        window.notify_text_input_changed(&focus);
         cx.notify();
     }
 
@@ -1135,16 +1833,12 @@ impl EntityInputHandler for WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (query, _) = sidebar::apply_query_utf16_edit(
-            self.sidebar.query(),
-            range_utf16,
-            self.search_marked.clone(),
-            text,
-        );
-        self.search_marked = None;
-        self.sidebar.set_query(query);
-        window.notify_text_input_changed(&self.sidebar_focus.search_input);
-        cx.notify();
+        let target = self.text_input_target;
+        let marked = self.active_marked_range();
+        let (next, _) =
+            sidebar::apply_query_utf16_edit(self.target_text(target), range_utf16, marked, text);
+        self.text_marked = None;
+        self.set_target_text(target, next, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -1155,20 +1849,20 @@ impl EntityInputHandler for WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (query, start) = sidebar::apply_query_utf16_edit(
-            self.sidebar.query(),
+        let target = self.text_input_target;
+        let marked = self.active_marked_range();
+        let (next, start) = sidebar::apply_query_utf16_edit(
+            self.target_text(target),
             range_utf16,
-            self.search_marked.clone(),
+            marked,
             new_text,
         );
-        self.search_marked = if new_text.is_empty() {
+        self.text_marked = if new_text.is_empty() {
             None
         } else {
-            Some(start..start + new_text.len())
+            Some((target, start..start + new_text.len()))
         };
-        self.sidebar.set_query(query);
-        window.notify_text_input_changed(&self.sidebar_focus.search_input);
-        cx.notify();
+        self.set_target_text(target, next, window, cx);
     }
 
     fn bounds_for_range(
@@ -1198,7 +1892,11 @@ impl EntityInputHandler for WorkspaceView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.sidebar.query().encode_utf16().count())
+        Some(
+            self.target_text(self.text_input_target)
+                .encode_utf16()
+                .count(),
+        )
     }
 }
 
@@ -1228,44 +1926,81 @@ fn ui_font(theme: &ThemeTokens, weight: u16) -> gpui::Font {
 impl Render for WorkspaceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
-        let titlebar = titlebar::render_titlebar(
-            &theme,
-            TitlebarModel {
-                file_name: self.state.display_name(),
-                dirty: self.state.is_dirty(),
-                source_mode: self.state.chip_visible(),
-            },
-            self.titlebar_platform,
-            cx.listener(Self::on_mode_chip_clicked),
-            &self.mode_chip_focus,
-        );
-        let statusbar = statusbar::render_statusbar(
-            &theme,
-            StatusbarModel {
-                sidebar_visible: self.sidebar.is_visible(),
-                source_mode: self.state.is_source_mode(),
-                theme_mode: self.state.theme_mode(),
-                stats: &self.stats,
-                stats_open: self.state.stats_open(),
-                error: self.state.error(),
-                focus_mode: self.state.focus_mode(),
-                typewriter_mode: self.state.typewriter_mode(),
-            },
-            &self.statusbar_focus,
-            cx.listener(Self::on_toggle_sidebar_clicked),
-            cx.listener(Self::on_toggle_source_clicked),
-            cx.listener(Self::on_toggle_theme_clicked),
-            cx.listener(Self::on_toggle_stats_clicked),
-        );
-        let popover = self
-            .state
-            .stats_open()
+        let zen = self.state.is_zen_mode();
+        let chrome = chrome_visibility(zen, self.sidebar.is_visible());
+
+        let titlebar = chrome.titlebar.then(|| {
+            titlebar::render_titlebar(
+                &theme,
+                TitlebarModel {
+                    file_name: self.state.display_name(),
+                    dirty: self.state.is_dirty(),
+                    source_mode: self.state.chip_visible(),
+                },
+                self.titlebar_platform,
+                cx.listener(Self::on_mode_chip_clicked),
+                &self.mode_chip_focus,
+            )
+        });
+        let statusbar = chrome.statusbar.then(|| {
+            statusbar::render_statusbar(
+                &theme,
+                StatusbarModel {
+                    sidebar_visible: self.sidebar.is_visible(),
+                    source_mode: self.state.is_source_mode(),
+                    theme_mode: self.state.theme_mode(),
+                    stats: &self.stats,
+                    stats_open: self.state.stats_open(),
+                    error: self.state.error(),
+                    focus_mode: self.state.focus_mode(),
+                    typewriter_mode: self.state.typewriter_mode(),
+                },
+                &self.statusbar_focus,
+                cx.listener(Self::on_toggle_sidebar_clicked),
+                cx.listener(Self::on_toggle_source_clicked),
+                cx.listener(Self::on_toggle_theme_clicked),
+                cx.listener(Self::on_toggle_stats_clicked),
+            )
+        });
+        let popover = (chrome.statusbar && self.state.stats_open())
             .then(|| statusbar::render_stats_popover(&theme, &self.stats));
+
         let view_entity = cx.entity();
-        let sidebar = self.sidebar.is_visible().then(|| {
+        let sidebar = chrome.sidebar.then(|| {
             sidebar::render_sidebar(&theme, &self.sidebar, &view_entity, &self.sidebar_focus)
         });
+
+        // Zen mode keeps the editor's own centered write column and hides the
+        // titlebar / sidebar / statusbar; focus & typewriter flags ride on the
+        // editor entity untouched.
         let editor = self.editor.clone();
+        let canvas: AnyElement = if zen {
+            div()
+                .flex()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .justify_center()
+                .child(
+                    div()
+                        .h_full()
+                        .w_full()
+                        .max_w(px(theme.spacing.content_max_width))
+                        .min_w(px(0.0))
+                        .child(editor),
+                )
+                .into_any_element()
+        } else {
+            editor.into_any_element()
+        };
+
+        let find_bar = self
+            .find
+            .is_open()
+            .then(|| find_bar::render_find_bar(&theme, &self.find, &view_entity, &self.find_focus));
+        let palette = self.palette.is_open().then(|| {
+            palette::render_palette(&theme, &self.palette, &view_entity, &self.palette_focus)
+        });
         let root_focus = self.root_focus.clone();
 
         let mut root = div()
@@ -1288,7 +2023,14 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_workspace_search_action))
             .on_action(cx.listener(Self::on_toggle_theme_action))
             .on_action(cx.listener(Self::on_toggle_source_mode_action))
-            .child(titlebar)
+            .on_action(cx.listener(Self::on_open_find))
+            .on_action(cx.listener(Self::on_open_replace))
+            .on_action(cx.listener(Self::on_quick_open))
+            .on_action(cx.listener(Self::on_command_palette))
+            .on_action(cx.listener(Self::on_toggle_zen_mode))
+            .on_action(cx.listener(Self::on_dismiss_overlay))
+            .on_key_down(cx.listener(Self::on_workspace_key_down))
+            .when_some(titlebar, |root, titlebar| root.child(titlebar))
             .child(
                 div()
                     .flex()
@@ -1299,21 +2041,23 @@ impl Render for WorkspaceView {
                     .when_some(sidebar, |row, sidebar| row.child(sidebar))
                     .child(
                         div()
+                            .relative()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_h(px(0.0))
                             .min_w(px(0.0))
                             .overflow_hidden()
-                            .child(editor),
+                            .child(canvas)
+                            .when_some(find_bar, |column, bar| column.child(bar)),
                     ),
             )
-            .child(statusbar);
+            .when_some(statusbar, |root, statusbar| root.child(statusbar));
 
         if let Some(popover) = popover {
             root = root.child(popover);
         }
-        if self.sidebar_drag.is_some() {
+        if self.sidebar_drag.is_some() && !zen {
             root = root.child(
                 div()
                     .id("sidebar-resize-overlay")
@@ -1338,6 +2082,9 @@ impl Render for WorkspaceView {
                         cx.listener(Self::on_mouse_up_after_sidebar_resize),
                     ),
             );
+        }
+        if let Some(palette) = palette {
+            root = root.child(palette);
         }
         root
     }
@@ -1653,5 +2400,130 @@ mod tests {
         state.set_loaded(PathBuf::from("notes.md"), LineEnding::Lf);
         assert!(!state.focus_mode());
         assert!(!state.typewriter_mode());
+    }
+
+    #[test]
+    fn zen_mode_hides_all_chrome_and_restores_previous_sidebar_state() {
+        let mut state = WorkspaceState::new_untitled();
+        assert!(!state.is_zen_mode());
+        assert_eq!(
+            chrome_visibility(false, true),
+            ChromeVisibility {
+                titlebar: true,
+                sidebar: true,
+                statusbar: true,
+            }
+        );
+        assert_eq!(
+            chrome_visibility(false, false),
+            ChromeVisibility {
+                titlebar: true,
+                sidebar: false,
+                statusbar: true,
+            }
+        );
+        assert_eq!(
+            chrome_visibility(true, true),
+            ChromeVisibility {
+                titlebar: false,
+                sidebar: false,
+                statusbar: false,
+            }
+        );
+        assert_eq!(
+            chrome_visibility(true, false),
+            ChromeVisibility {
+                titlebar: false,
+                sidebar: false,
+                statusbar: false,
+            }
+        );
+
+        // Entering Zen leaves the sidebar's own expanded flag untouched, so
+        // leaving restores exactly what was visible before.
+        let sidebar_visible = true;
+        state.set_zen_mode(true);
+        assert!(state.is_zen_mode());
+        let hidden = chrome_visibility(state.is_zen_mode(), sidebar_visible);
+        assert!(!hidden.titlebar && !hidden.sidebar && !hidden.statusbar);
+        state.set_zen_mode(false);
+        assert!(!state.is_zen_mode());
+        assert_eq!(
+            chrome_visibility(state.is_zen_mode(), sidebar_visible),
+            ChromeVisibility {
+                titlebar: true,
+                sidebar: true,
+                statusbar: true,
+            }
+        );
+
+        // A sidebar that was collapsed before Zen stays collapsed afterwards.
+        state.set_zen_mode(true);
+        let restored = chrome_visibility(state.is_zen_mode(), false);
+        assert!(!restored.titlebar && !restored.sidebar && !restored.statusbar);
+        state.set_zen_mode(false);
+        assert_eq!(
+            chrome_visibility(state.is_zen_mode(), false),
+            ChromeVisibility {
+                titlebar: true,
+                sidebar: false,
+                statusbar: true,
+            }
+        );
+    }
+
+    #[test]
+    fn zen_mode_survives_document_swaps_and_keeps_writing_modes() {
+        let mut state = WorkspaceState::new_untitled();
+        state.set_writing_modes(true, true);
+        state.set_zen_mode(true);
+        assert!(state.focus_mode());
+        assert!(state.typewriter_mode());
+
+        state.set_loaded(PathBuf::from("notes/a.md"), LineEnding::Lf);
+        assert!(state.is_zen_mode(), "opening a document keeps Zen mode");
+        assert!(!state.focus_mode(), "document swap resets writing modes");
+        assert!(!state.typewriter_mode());
+
+        state.set_writing_modes(false, true);
+        state.reset_untitled();
+        assert!(state.is_zen_mode(), "New keeps Zen mode");
+        assert!(!state.focus_mode());
+        assert!(!state.typewriter_mode());
+    }
+
+    #[test]
+    fn dismiss_priority_is_palette_then_find_then_zen() {
+        assert_eq!(overlay_dismiss_target(false, false, false), None);
+        assert_eq!(
+            overlay_dismiss_target(false, false, true),
+            Some(OverlayDismiss::ZenMode)
+        );
+        assert_eq!(
+            overlay_dismiss_target(false, true, false),
+            Some(OverlayDismiss::FindBar)
+        );
+        assert_eq!(
+            overlay_dismiss_target(false, true, true),
+            Some(OverlayDismiss::FindBar),
+            "find bar closes before Zen mode"
+        );
+        assert_eq!(
+            overlay_dismiss_target(true, false, false),
+            Some(OverlayDismiss::CommandPalette)
+        );
+        assert_eq!(
+            overlay_dismiss_target(true, false, true),
+            Some(OverlayDismiss::CommandPalette)
+        );
+        assert_eq!(
+            overlay_dismiss_target(true, true, false),
+            Some(OverlayDismiss::CommandPalette),
+            "palette closes before the find bar"
+        );
+        assert_eq!(
+            overlay_dismiss_target(true, true, true),
+            Some(OverlayDismiss::CommandPalette)
+        );
     }
 }

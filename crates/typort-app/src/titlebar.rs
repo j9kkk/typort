@@ -28,6 +28,12 @@ use typort_theme::{Color, ThemeTokens};
 /// back to Live Preview.
 pub const MODE_CHIP_LABEL: &str = "Source Code ×";
 
+/// Whether the titlebar chrome is part of the visible shell. Zen mode hides
+/// the whole titlebar (and its window controls row) in the workspace shell.
+pub const fn titlebar_visible(zen_mode: bool) -> bool {
+    !zen_mode
+}
+
 /// macOS traffic-light inset reserved on both sides of the centered title.
 pub const MACOS_TRAFFIC_LIGHT_INSET: f32 = 76.0;
 
@@ -375,6 +381,12 @@ mod tests {
     fn mode_chip_only_visible_in_source_mode() {
         assert_eq!(mode_chip_label(false), None);
         assert_eq!(mode_chip_label(true), Some("Source Code ×"));
+    }
+
+    #[test]
+    fn titlebar_hides_in_zen_mode() {
+        assert!(titlebar_visible(false));
+        assert!(!titlebar_visible(true));
     }
 
     #[test]

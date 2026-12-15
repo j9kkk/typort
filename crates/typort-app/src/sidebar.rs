@@ -407,10 +407,34 @@ impl SidebarState {
         file_rows(&self.tree, &self.collapsed_dirs, self.file_mode)
     }
 
+    /// Every Markdown file in the workspace tree, depth-first in tree display
+    /// order (a directory's subtree before its sibling files). Used as the
+    /// Quick Open snapshot.
+    pub fn markdown_files(&self) -> Vec<PathBuf> {
+        fn collect(entries: &[FileEntry], out: &mut Vec<PathBuf>) {
+            for entry in entries {
+                if entry.is_dir {
+                    collect(&entry.children, out);
+                } else {
+                    out.push(entry.path.clone());
+                }
+            }
+        }
+        let mut files = Vec::new();
+        collect(&self.tree, &mut files);
+        files
+    }
+
     /// Expands/collapses the sidebar panel and returns the new visibility.
     pub fn toggle_visible(&mut self) -> bool {
         self.visible = !self.visible;
         self.visible
+    }
+
+    /// Sets sidebar visibility explicitly (Zen mode restores the exact
+    /// pre-Zen flag on exit).
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
     }
 
     /// Switches the active view, refreshing workspace hits when entering
@@ -1533,6 +1557,11 @@ mod tests {
         state.focus_search();
         assert!(state.is_visible());
         assert_eq!(state.tab, SidebarTab::Search);
+
+        state.set_visible(false);
+        assert!(!state.is_visible());
+        state.set_visible(true);
+        assert!(state.is_visible());
     }
 
     #[test]
@@ -1905,5 +1934,26 @@ mod tests {
         let (text, adjusted) = query_text_for_utf16_range("a中😀b", 1..4);
         assert_eq!(text, "中😀");
         assert_eq!(adjusted, 1..4);
+    }
+
+    #[test]
+    fn markdown_files_lists_workspace_tree_in_display_order() {
+        let root = temp_workspace("palette-files");
+        write_md(&root, "b.md", "# B");
+        write_md(&root, "notes/a.md", "# A");
+        write_md(&root, "notes/deep/c.md", "# C");
+        fs::write(root.join("ignore.txt"), "x").unwrap();
+
+        let mut state = SidebarState::new();
+        assert!(state.markdown_files().is_empty());
+        state.open_workspace(root.clone()).unwrap();
+        assert_eq!(
+            state.markdown_files(),
+            vec![
+                root.join("notes/deep/c.md"),
+                root.join("notes/a.md"),
+                root.join("b.md"),
+            ]
+        );
     }
 }
