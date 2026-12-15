@@ -1,27 +1,37 @@
-//! The Typort workspace shell: minimal titlebar + editor canvas + status bar.
+//! The Typort workspace shell: minimal titlebar + left sidebar + editor canvas
+//! + status bar.
 //!
-//! Owns the pure [`WorkspaceState`], the [`EditorView`] entity, live
-//! [`StatsSummary`] counters, autosave debounce scheduling and the file action
-//! handlers (New / Open / Save / Save As). File dialogs and atomic disk I/O
-//! live in [`crate::file_ops`]; titlebar and statusbar rendering live in their
+//! Owns the pure [`WorkspaceState`], the [`EditorView`] entity, the left
+//! [`SidebarState`] (file tree / outline / workspace search), live
+//! [`StatsSummary`] counters, autosave debounce scheduling and the file/action
+//! handlers (New / Open / Save / Save As / Toggle Sidebar / Open Folder /
+//! Workspace Search). File dialogs and atomic disk I/O live in
+//! [`crate::file_ops`]; sidebar, titlebar and statusbar rendering live in their
 //! own modules so every visual token comes from [`ThemeTokens`].
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Context, Entity, FocusHandle, FontFallbacks, FontWeight, Hsla, IntoElement,
-    Render, Rgba, Subscription, Window, div, font, px,
+    App, Bounds, ClickEvent, Context, Entity, EntityInputHandler, FocusHandle, FontFallbacks,
+    FontWeight, Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, Rgba, Subscription, UTF16Selection, Window, div, font, px,
+    size,
 };
 use typort_core::{FileDocument, LineEnding};
 use typort_editor::{EditorEvent, EditorState, EditorView, ToggleSourceMode, ViewMode};
 use typort_theme::{Color, ThemeMode, ThemeTokens};
 
 use crate::file_ops::{self, AutoSaveTimer, StartupDocument};
+use crate::sidebar::{self, FileViewMode, SidebarFocusHandles, SidebarState, SidebarTab};
 use crate::statusbar::{self, StatsSummary, StatusbarFocusHandles, StatusbarModel};
 use crate::titlebar::{self, TitlebarModel, TitlebarPlatform};
-use crate::{FileNew, FileOpen, FileSave, FileSaveAs, ToggleTheme};
+use crate::{
+    FileNew, FileOpen, FileSave, FileSaveAs, OpenFolder, ToggleSidebar, ToggleTheme,
+    WorkspaceSearch,
+};
 
 /// Application name used in OS window titles and menus.
 pub const APP_NAME: &str = "Typort";
@@ -47,6 +57,8 @@ pub struct WorkspaceState {
     mode: ViewMode,
     theme_mode: ThemeMode,
     stats_open: bool,
+    focus_mode: bool,
+    typewriter_mode: bool,
     error: Option<String>,
 }
 
@@ -67,6 +79,8 @@ impl WorkspaceState {
             mode: ViewMode::Live,
             theme_mode: ThemeMode::Light,
             stats_open: false,
+            focus_mode: false,
+            typewriter_mode: false,
             error: None,
         }
     }
@@ -113,6 +127,23 @@ impl WorkspaceState {
         self.stats_open
     }
 
+    /// Whether focus mode (F8) is active in the editor.
+    pub fn focus_mode(&self) -> bool {
+        self.focus_mode
+    }
+
+    /// Whether typewriter mode (F9) is active in the editor.
+    pub fn typewriter_mode(&self) -> bool {
+        self.typewriter_mode
+    }
+
+    /// Mirrors the editor's writing-mode flags (shown as a compact status-bar
+    /// badge while active).
+    pub fn set_writing_modes(&mut self, focus_mode: bool, typewriter_mode: bool) {
+        self.focus_mode = focus_mode;
+        self.typewriter_mode = typewriter_mode;
+    }
+
     /// Latest non-fatal file error, if any.
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
@@ -137,6 +168,8 @@ impl WorkspaceState {
         self.dirty = false;
         self.mode = ViewMode::Live;
         self.stats_open = false;
+        self.focus_mode = false;
+        self.typewriter_mode = false;
         self.error = None;
     }
 
@@ -234,7 +267,14 @@ pub fn edit_signal(version_changed: bool, was_marked: bool, is_marked: bool) -> 
     }
 }
 
-/// GPUI view hosting the editor canvas, titlebar and status bar.
+/// Active sidebar width drag started from the right-edge hot zone.
+#[derive(Debug, Clone, Copy)]
+struct SidebarDrag {
+    start_width: f32,
+    start_x: f32,
+}
+
+/// GPUI view hosting the titlebar, left sidebar, editor canvas and status bar.
 pub struct WorkspaceView {
     state: WorkspaceState,
     editor: Entity<EditorView>,
@@ -245,8 +285,13 @@ pub struct WorkspaceView {
     autosave_timer: AutoSaveTimer,
     autosave_generation: u64,
     editor_subscription: Subscription,
+    editor_observer: Subscription,
     root_focus: FocusHandle,
     mode_chip_focus: FocusHandle,
+    sidebar: SidebarState,
+    sidebar_focus: SidebarFocusHandles,
+    sidebar_drag: Option<SidebarDrag>,
+    search_marked: Option<Range<usize>>,
     statusbar_focus: StatusbarFocusHandles,
     titlebar_platform: TitlebarPlatform,
 }
@@ -273,13 +318,40 @@ impl WorkspaceView {
             cx.subscribe_in(&editor, window, |this, _editor, event, window, cx| {
                 this.on_editor_event(event, window, cx);
             });
+        let editor_observer = Self::writing_mode_observer(&editor, cx);
         let stats = Self::stats_for(&editor, cx);
         let last_version = editor.read(cx).state().buffer().version();
         let ime_marked = editor.read(cx).state().ime().is_marked();
 
+        let (outline, viewport_byte) = {
+            let editor_state = editor.read(cx).state();
+            (
+                typort_core::extract_outline(editor_state.text(), editor_state.ast()),
+                editor_state.viewport_byte(),
+            )
+        };
+        let mut sidebar = SidebarState::new();
+        sidebar.on_viewport_byte(viewport_byte);
+        sidebar.set_outline(outline);
+        if let Some(path) = &path {
+            sidebar.set_active_file(Some(path.clone()));
+            sidebar.show_single_file_outline();
+        }
+
         let root_focus = cx.focus_handle();
         let mode_chip_focus = cx.focus_handle();
+        let sidebar_focus = SidebarFocusHandles {
+            files_tab: cx.focus_handle(),
+            outline_tab: cx.focus_handle(),
+            search_tab: cx.focus_handle(),
+            open_folder: cx.focus_handle(),
+            tree_mode: cx.focus_handle(),
+            flat_mode: cx.focus_handle(),
+            case_toggle: cx.focus_handle(),
+            search_input: cx.focus_handle(),
+        };
         let statusbar_focus = StatusbarFocusHandles {
+            sidebar_toggle: cx.focus_handle(),
             source_toggle: cx.focus_handle(),
             theme_toggle: cx.focus_handle(),
             stats_toggle: cx.focus_handle(),
@@ -295,8 +367,13 @@ impl WorkspaceView {
             autosave_timer: AutoSaveTimer::new(),
             autosave_generation: 0,
             editor_subscription,
+            editor_observer,
             root_focus,
             mode_chip_focus,
+            sidebar,
+            sidebar_focus,
+            sidebar_drag: None,
+            search_marked: None,
             statusbar_focus,
             titlebar_platform: TitlebarPlatform::current(),
         };
@@ -324,6 +401,41 @@ impl WorkspaceView {
         StatsSummary::compute(state.text(), selected_text(state))
     }
 
+    /// Re-renders the status bar badge when F8 / F9 flip the editor's writing
+    /// modes (they do not emit an `EditorEvent`, only `cx.notify`).
+    fn writing_mode_observer(editor: &Entity<EditorView>, cx: &mut Context<Self>) -> Subscription {
+        cx.observe(editor, |this, editor, cx| {
+            let (focus_mode, typewriter_mode) = {
+                let editor = editor.read(cx);
+                (editor.focus_mode(), editor.typewriter_mode())
+            };
+            if this.state.focus_mode() != focus_mode
+                || this.state.typewriter_mode() != typewriter_mode
+            {
+                this.state.set_writing_modes(focus_mode, typewriter_mode);
+                cx.notify();
+            }
+        })
+    }
+
+    /// Outline + viewport anchor mirrored from the current editor state.
+    fn sidebar_editor_snapshot(
+        editor: &Entity<EditorView>,
+        cx: &App,
+    ) -> (Vec<typort_core::OutlineItem>, usize) {
+        let state = editor.read(cx).state();
+        (
+            typort_core::extract_outline(state.text(), state.ast()),
+            state.viewport_byte(),
+        )
+    }
+
+    fn sync_sidebar_outline(&mut self, cx: &App) {
+        let (outline, viewport_byte) = Self::sidebar_editor_snapshot(&self.editor, cx);
+        self.sidebar.on_viewport_byte(viewport_byte);
+        self.sidebar.set_outline(outline);
+    }
+
     fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.editor.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -347,8 +459,10 @@ impl WorkspaceView {
         let subscription = cx.subscribe_in(&editor, window, |this, _editor, event, window, cx| {
             this.on_editor_event(event, window, cx);
         });
+        let observer = Self::writing_mode_observer(&editor, cx);
         self.editor = editor;
         self.editor_subscription = subscription;
+        self.editor_observer = observer;
     }
 
     fn on_editor_event(
@@ -380,14 +494,17 @@ impl WorkspaceView {
                 } else if signal.schedule_autosave {
                     self.schedule_autosave(window, cx);
                 }
+                self.sync_sidebar_outline(cx);
                 cx.notify();
             }
             EditorEvent::ModeChanged(mode) => {
                 self.state.set_mode(mode);
                 cx.notify();
             }
-            // Reserved for M2-3 outline linkage; no shell behaviour yet.
-            EditorEvent::ViewportByteChanged(_) => {}
+            EditorEvent::ViewportByteChanged(offset) => {
+                self.sidebar.on_viewport_byte(offset);
+                cx.notify();
+            }
         }
     }
 
@@ -479,8 +596,14 @@ impl WorkspaceView {
         self.stats = Self::stats_for(&self.editor, cx);
         self.last_version = self.editor.read(cx).state().buffer().version();
         self.ime_marked = self.editor.read(cx).state().ime().is_marked();
-        self.state.set_loaded(path, document.line_ending);
+        self.state.set_loaded(path.clone(), document.line_ending);
         self.cancel_autosave();
+        self.search_marked = None;
+        self.sidebar.set_active_file(Some(path));
+        self.sync_sidebar_outline(cx);
+        if self.sidebar.workspace_root().is_none() {
+            self.sidebar.show_single_file_outline();
+        }
         self.focus_editor(window, cx);
         self.sync_window_title(window);
         cx.notify();
@@ -495,6 +618,10 @@ impl WorkspaceView {
         self.ime_marked = self.editor.read(cx).state().ime().is_marked();
         self.state.reset_untitled();
         self.cancel_autosave();
+        self.search_marked = None;
+        self.sidebar.set_active_file(None);
+        self.sidebar.on_viewport_byte(0);
+        self.sidebar.set_outline(Vec::new());
         self.focus_editor(window, cx);
         self.sync_window_title(window);
         cx.notify();
@@ -502,16 +629,20 @@ impl WorkspaceView {
 
     fn open_from_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = file_ops::pick_open_file() {
-            self.open_path(path, window, cx);
+            let _ = self.open_path(path, window, cx);
         }
     }
 
-    fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match file_ops::read_document(&path) {
-            Ok(document) => self.replace_with_document(path, document, window, cx),
+            Ok(document) => {
+                self.replace_with_document(path, document, window, cx);
+                true
+            }
             Err(err) => {
                 self.state.set_error(format!("打开失败：{err}"));
                 cx.notify();
+                false
             }
         }
     }
@@ -638,6 +769,390 @@ impl WorkspaceView {
         self.focus_editor(window, cx);
         cx.notify();
     }
+
+    // ---------------------------------------------------------------------
+    // Sidebar (M2-3): toggle, workspace open, files / outline / search views,
+    // and right-edge width dragging.
+    // ---------------------------------------------------------------------
+
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self.sidebar.toggle_visible();
+        if !visible {
+            self.search_marked = None;
+            self.focus_editor(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = file_ops::pick_folder() else {
+            return;
+        };
+        match self.sidebar.open_workspace(root) {
+            Ok(()) => {
+                self.focus_editor(window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.state.set_error(format!("打开文件夹失败：{err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_toggle_sidebar_action(
+        &mut self,
+        _: &ToggleSidebar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_sidebar(window, cx);
+    }
+
+    fn on_open_folder_action(
+        &mut self,
+        _: &OpenFolder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_folder_dialog(window, cx);
+    }
+
+    fn on_workspace_search_action(
+        &mut self,
+        _: &WorkspaceSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar.focus_search();
+        window.focus(&self.sidebar_focus.search_input, cx);
+        cx.notify();
+    }
+
+    fn on_toggle_sidebar_clicked(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_sidebar(window, cx);
+        self.focus_editor(window, cx);
+    }
+
+    pub(crate) fn on_sidebar_tab_selected(
+        &mut self,
+        tab: SidebarTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar.select_tab(tab);
+        match tab {
+            SidebarTab::Search => window.focus(&self.sidebar_focus.search_input, cx),
+            _ => self.focus_editor(window, cx),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_sidebar_file_mode_selected(
+        &mut self,
+        mode: FileViewMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar.set_file_mode(mode);
+        cx.notify();
+    }
+
+    pub(crate) fn on_sidebar_dir_toggled(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.sidebar.toggle_dir(&path);
+        cx.notify();
+    }
+
+    pub(crate) fn on_sidebar_file_clicked(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.open_path(path, window, cx);
+    }
+
+    pub(crate) fn on_sidebar_outline_clicked(
+        &mut self,
+        byte_offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            editor.scroll_to_byte(byte_offset, false, cx)
+        });
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_sidebar_search_hit_clicked(
+        &mut self,
+        path: PathBuf,
+        byte_offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_path(path, window, cx) {
+            self.editor.update(cx, |editor, cx| {
+                editor.scroll_to_byte(byte_offset, false, cx)
+            });
+            self.focus_editor(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn on_sidebar_open_folder_clicked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_folder_dialog(window, cx);
+    }
+
+    pub(crate) fn on_sidebar_case_toggled(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.toggle_case_sensitive();
+        cx.notify();
+    }
+
+    pub(crate) fn on_sidebar_search_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.sidebar_focus.search_input, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_sidebar_search_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                self.focus_editor(window, cx);
+                cx.notify();
+            }
+            "enter" => {
+                cx.stop_propagation();
+                let first_hit = self.sidebar.hits().first().cloned();
+                if let Some(hit) = first_hit {
+                    self.on_sidebar_search_hit_clicked(hit.path, hit.byte_offset, window, cx);
+                }
+            }
+            "backspace" => {
+                cx.stop_propagation();
+                let mut query = self.sidebar.query().to_owned();
+                self.search_marked = None;
+                if query.pop().is_some() {
+                    self.sidebar.set_query(query);
+                    window.notify_text_input_changed(&self.sidebar_focus.search_input);
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn on_sidebar_resize_start(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_drag = Some(SidebarDrag {
+            start_width: self.sidebar.width(),
+            start_x: event.position.x.as_f32(),
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn on_sidebar_resize_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.sidebar_drag else {
+            return;
+        };
+        if !event.dragging() {
+            return;
+        }
+        let delta = event.position.x.as_f32() - drag.start_x;
+        self.sidebar
+            .set_width(sidebar::resized_sidebar_width(drag.start_width, delta));
+        cx.notify();
+    }
+
+    pub(crate) fn on_sidebar_resize_end(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Releases the width drag on the full-window resize overlay (GPUI has no
+    /// implicit pointer capture for plain `on_mouse_down` listeners, so the
+    /// overlay is rendered only while `sidebar_drag` is active).
+    fn on_mouse_up_after_sidebar_resize(
+        &mut self,
+        _: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_sidebar_resize_end(window, cx);
+    }
+
+    /// Overlay mouse-move bridge: also clears a stale drag if the release was
+    /// missed before the overlay painted.
+    fn on_sidebar_resize_overlay_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_drag.is_none() {
+            return;
+        }
+        if !event.dragging() {
+            self.on_sidebar_resize_end(window, cx);
+            return;
+        }
+        self.on_sidebar_resize_move(event, window, cx);
+    }
+
+    /// A fresh press while the overlay is still up means the previous release
+    /// was missed; cancel the stale drag instead of blocking the click.
+    fn on_sidebar_resize_overlay_cancel(
+        &mut self,
+        _: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+}
+
+impl EntityInputHandler for WorkspaceView {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (text, actual) = sidebar::query_text_for_utf16_range(self.sidebar.query(), range_utf16);
+        *adjusted_range = Some(actual);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = self.sidebar.query().encode_utf16().count();
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let marked = self.search_marked.as_ref()?;
+        let query = self.sidebar.query();
+        let start = sidebar::byte_to_utf16_in_str(query, marked.start.min(query.len()));
+        let end = sidebar::byte_to_utf16_in_str(query, marked.end.min(query.len())).max(start);
+        Some(start..end)
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_marked = None;
+        window.notify_text_input_changed(&self.sidebar_focus.search_input);
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (query, _) = sidebar::apply_query_utf16_edit(
+            self.sidebar.query(),
+            range_utf16,
+            self.search_marked.clone(),
+            text,
+        );
+        self.search_marked = None;
+        self.sidebar.set_query(query);
+        window.notify_text_input_changed(&self.sidebar_focus.search_input);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (query, start) = sidebar::apply_query_utf16_edit(
+            self.sidebar.query(),
+            range_utf16,
+            self.search_marked.clone(),
+            new_text,
+        );
+        self.search_marked = if new_text.is_empty() {
+            None
+        } else {
+            Some(start..start + new_text.len())
+        };
+        self.sidebar.set_query(query);
+        window.notify_text_input_changed(&self.sidebar_focus.search_input);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(Bounds::new(
+            element_bounds.origin,
+            size(px(1.0), px(self.theme.typography.font_size_ui)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.sidebar.query().encode_utf16().count())
+    }
 }
 
 fn selected_text(state: &EditorState) -> Option<&str> {
@@ -680,13 +1195,17 @@ impl Render for WorkspaceView {
         let statusbar = statusbar::render_statusbar(
             &theme,
             StatusbarModel {
+                sidebar_visible: self.sidebar.is_visible(),
                 source_mode: self.state.is_source_mode(),
                 theme_mode: self.state.theme_mode(),
                 stats: &self.stats,
                 stats_open: self.state.stats_open(),
                 error: self.state.error(),
+                focus_mode: self.state.focus_mode(),
+                typewriter_mode: self.state.typewriter_mode(),
             },
             &self.statusbar_focus,
+            cx.listener(Self::on_toggle_sidebar_clicked),
             cx.listener(Self::on_toggle_source_clicked),
             cx.listener(Self::on_toggle_theme_clicked),
             cx.listener(Self::on_toggle_stats_clicked),
@@ -695,6 +1214,10 @@ impl Render for WorkspaceView {
             .state
             .stats_open()
             .then(|| statusbar::render_stats_popover(&theme, &self.stats));
+        let view_entity = cx.entity();
+        let sidebar = self.sidebar.is_visible().then(|| {
+            sidebar::render_sidebar(&theme, &self.sidebar, &view_entity, &self.sidebar_focus)
+        });
         let editor = self.editor.clone();
         let root_focus = self.root_focus.clone();
 
@@ -713,21 +1236,61 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_file_open))
             .on_action(cx.listener(Self::on_file_save))
             .on_action(cx.listener(Self::on_file_save_as))
+            .on_action(cx.listener(Self::on_toggle_sidebar_action))
+            .on_action(cx.listener(Self::on_open_folder_action))
+            .on_action(cx.listener(Self::on_workspace_search_action))
             .on_action(cx.listener(Self::on_toggle_theme_action))
             .on_action(cx.listener(Self::on_toggle_source_mode_action))
             .child(titlebar)
             .child(
                 div()
+                    .flex()
                     .flex_1()
                     .min_h(px(0.0))
                     .min_w(px(0.0))
                     .overflow_hidden()
-                    .child(editor),
+                    .when_some(sidebar, |row, sidebar| row.child(sidebar))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(editor),
+                    ),
             )
             .child(statusbar);
 
         if let Some(popover) = popover {
             root = root.child(popover);
+        }
+        if self.sidebar_drag.is_some() {
+            root = root.child(
+                div()
+                    .id("sidebar-resize-overlay")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .left_0()
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(Self::on_sidebar_resize_overlay_cancel),
+                    )
+                    .on_mouse_move(cx.listener(Self::on_sidebar_resize_overlay_move))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(Self::on_mouse_up_after_sidebar_resize),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(Self::on_mouse_up_after_sidebar_resize),
+                    ),
+            );
         }
         root
     }
@@ -956,5 +1519,27 @@ mod tests {
             display_name_or_default(Some(Path::new("/tmp/notes.md"))),
             "notes.md"
         );
+    }
+
+    #[test]
+    fn writing_modes_are_mirrored_and_reset_with_document_swaps() {
+        let mut state = WorkspaceState::new_untitled();
+        assert!(!state.focus_mode());
+        assert!(!state.typewriter_mode());
+        state.set_writing_modes(true, false);
+        assert!(state.focus_mode());
+        assert!(!state.typewriter_mode());
+        state.set_writing_modes(true, true);
+        assert!(state.focus_mode());
+        assert!(state.typewriter_mode());
+
+        state.reset_untitled();
+        assert!(!state.focus_mode());
+        assert!(!state.typewriter_mode());
+
+        state.set_writing_modes(false, true);
+        state.set_loaded(PathBuf::from("notes.md"), LineEnding::Lf);
+        assert!(!state.focus_mode());
+        assert!(!state.typewriter_mode());
     }
 }

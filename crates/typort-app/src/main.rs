@@ -7,6 +7,7 @@
 //! `Mod+B/I/K/1..6/0`) come from [`typort_editor::key_bindings`].
 
 mod file_ops;
+mod sidebar;
 mod statusbar;
 mod titlebar;
 mod workspace;
@@ -19,7 +20,17 @@ use workspace::{WORKSPACE_CONTEXT, WorkspaceView};
 
 actions!(
     typort_app,
-    [FileNew, FileOpen, FileSave, FileSaveAs, ToggleTheme, Quit]
+    [
+        FileNew,
+        FileOpen,
+        FileSave,
+        FileSaveAs,
+        ToggleSidebar,
+        OpenFolder,
+        WorkspaceSearch,
+        ToggleTheme,
+        Quit
+    ]
 );
 
 fn main() {
@@ -73,9 +84,25 @@ pub const fn workspace_source_toggle_keystroke(macos: bool) -> &'static str {
     if macos { "cmd-/" } else { "ctrl-/" }
 }
 
-/// Global shortcuts owned by the shell: File actions use the platform primary
-/// modifier; workspace-level source toggle backs up the editor binding; macOS
-/// binds Cmd+Q to Quit. Editor-local bindings are appended untouched.
+/// `Mod+Shift+L`: collapse/expand the Typora-style left sidebar.
+pub const fn toggle_sidebar_keystroke(macos: bool) -> &'static str {
+    if macos { "cmd-shift-l" } else { "ctrl-shift-l" }
+}
+
+/// `Mod+Shift+O`: pick a folder as the active workspace root.
+pub const fn open_folder_keystroke(macos: bool) -> &'static str {
+    if macos { "cmd-shift-o" } else { "ctrl-shift-o" }
+}
+
+/// `Mod+Shift+F`: expand the sidebar on the Search tab and focus its field.
+pub const fn workspace_search_keystroke(macos: bool) -> &'static str {
+    if macos { "cmd-shift-f" } else { "ctrl-shift-f" }
+}
+
+/// Global shortcuts owned by the shell: File actions and the three sidebar
+/// actions use the platform primary modifier; workspace-level source toggle
+/// backs up the editor binding; macOS binds Cmd+Q to Quit. Editor-local
+/// bindings are appended untouched.
 fn app_key_bindings() -> Vec<KeyBinding> {
     app_key_bindings_for(cfg!(target_os = "macos"))
 }
@@ -103,6 +130,21 @@ fn app_key_bindings_for(macos: bool) -> Vec<KeyBinding> {
         typort_editor::ToggleSourceMode,
         Some(WORKSPACE_CONTEXT),
     ));
+    bindings.push(KeyBinding::new(
+        toggle_sidebar_keystroke(macos),
+        ToggleSidebar,
+        None,
+    ));
+    bindings.push(KeyBinding::new(
+        open_folder_keystroke(macos),
+        OpenFolder,
+        None,
+    ));
+    bindings.push(KeyBinding::new(
+        workspace_search_keystroke(macos),
+        WorkspaceSearch,
+        None,
+    ));
     if let Some(keystroke) = quit_shortcut(macos) {
         bindings.push(KeyBinding::new(keystroke, Quit, None));
     }
@@ -120,6 +162,7 @@ fn app_menus() -> Vec<Menu> {
     let mut file_items = vec![
         MenuItem::action("New", FileNew),
         MenuItem::action("Open…", FileOpen),
+        MenuItem::action("Open Folder…", OpenFolder),
         MenuItem::separator(),
         MenuItem::action("Save", FileSave),
         MenuItem::action("Save As…", FileSaveAs),
@@ -152,6 +195,9 @@ fn app_menus() -> Vec<Menu> {
     ]));
 
     menus.push(Menu::new("View").items([
+        MenuItem::action("Toggle Sidebar", ToggleSidebar),
+        MenuItem::action("Workspace Search", WorkspaceSearch),
+        MenuItem::separator(),
         MenuItem::action("Source Mode", typort_editor::ToggleSourceMode),
         MenuItem::separator(),
         MenuItem::action("Toggle Light/Dark Theme", ToggleTheme),
@@ -169,23 +215,34 @@ mod tests {
     }
 
     #[test]
-    fn shell_bindings_add_file_workspace_and_quit_shortcuts() {
+    fn shell_bindings_add_file_sidebar_workspace_and_quit_shortcuts() {
         let editor = typort_editor::key_bindings();
-        // File New/Open/Save/SaveAs + workspace-level Mod+/ (+ Cmd+Q on macOS).
+        // File New/Open/Save/SaveAs (4) + sidebar ToggleSidebar/OpenFolder/
+        // WorkspaceSearch (3) + workspace-level Mod+/ (1) (+ Cmd+Q on macOS).
         assert_eq!(
             app_key_bindings_for(false).len(),
-            editor.len() + 4 + 1,
+            editor.len() + 4 + 3 + 1,
             "non-macOS shell bindings"
         );
         assert_eq!(
             app_key_bindings_for(true).len(),
-            editor.len() + 4 + 1 + 1,
+            editor.len() + 4 + 3 + 1 + 1,
             "macOS shell bindings include Cmd+Q"
         );
         assert_eq!(
             app_key_bindings().len(),
-            editor.len() + 4 + 1 + usize::from(cfg!(target_os = "macos"))
+            editor.len() + 4 + 3 + 1 + usize::from(cfg!(target_os = "macos"))
         );
+    }
+
+    #[test]
+    fn sidebar_shortcuts_match_card_contract() {
+        assert_eq!(toggle_sidebar_keystroke(false), "ctrl-shift-l");
+        assert_eq!(toggle_sidebar_keystroke(true), "cmd-shift-l");
+        assert_eq!(open_folder_keystroke(false), "ctrl-shift-o");
+        assert_eq!(open_folder_keystroke(true), "cmd-shift-o");
+        assert_eq!(workspace_search_keystroke(false), "ctrl-shift-f");
+        assert_eq!(workspace_search_keystroke(true), "cmd-shift-f");
     }
 
     #[test]
@@ -218,11 +275,12 @@ mod tests {
         assert_eq!(names, expected_prefix);
 
         let file = menu_named(&menus, "File").expect("File menu");
-        // New, Open, separator, Save, Save As (+ separator + Quit off macOS).
+        // New, Open, Open Folder, separator, Save, Save As
+        // (+ separator + Quit off macOS).
         if cfg!(target_os = "macos") {
-            assert_eq!(file.items.len(), 5);
+            assert_eq!(file.items.len(), 6);
         } else {
-            assert_eq!(file.items.len(), 7);
+            assert_eq!(file.items.len(), 8);
         }
 
         let format = menu_named(&menus, "Format").expect("Format menu");
@@ -230,6 +288,8 @@ mod tests {
         assert_eq!(format.items.len(), 11);
 
         let view = menu_named(&menus, "View").expect("View menu");
-        assert_eq!(view.items.len(), 3);
+        // Toggle Sidebar, Workspace Search, separator, Source Mode,
+        // separator, Toggle Light/Dark Theme.
+        assert_eq!(view.items.len(), 6);
     }
 }

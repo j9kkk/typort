@@ -1,8 +1,10 @@
 //! Minimal bottom status bar and the word-count detail popover.
 //!
-//! Left: source-mode toggle (`</> 源码模式`) and light/dark theme toggle.
-//! Right: live word / selection count that opens a details popover showing
-//! words, characters, characters without spaces, lines and reading time.
+//! Left: sidebar toggle (`☰`), source-mode toggle (`</> 源码模式`) and
+//! light/dark theme toggle. Right: a compact writing-mode badge (focus /
+//! typewriter, only while active) followed by the live word / selection count
+//! that opens a details popover showing words, characters, characters without
+//! spaces, lines and reading time.
 //! Every color, border, radius, spacing and type size comes from
 //! [`typort_theme::ThemeTokens`].
 
@@ -14,8 +16,16 @@ use gpui::{
 use typort_core::{DocumentStats, document_stats};
 use typort_theme::{Color, ThemeMode, ThemeTokens};
 
+/// Label of the sidebar toggle on the left of the status bar.
+pub const SIDEBAR_TOGGLE_LABEL: &str = "☰";
+
 /// Label of the source-mode toggle on the left of the status bar.
 pub const SOURCE_TOGGLE_LABEL: &str = "</> 源码模式";
+
+/// Compact writing-mode marker labels shown on the right while active.
+pub const FOCUS_MODE_BADGE_LABEL: &str = "专注";
+pub const TYPEWRITER_MODE_BADGE_LABEL: &str = "打字机";
+pub const WRITING_MODES_BADGE_LABEL: &str = "专注 · 打字机";
 
 /// Fixed popover width; the layout budget of the five detail rows.
 pub const STATS_POPOVER_WIDTH: f32 = 220.0;
@@ -75,6 +85,17 @@ impl StatsSummary {
     }
 }
 
+/// Compact status-bar marker for the active writing modes, or `None` when
+/// both focus mode and typewriter mode are off.
+pub const fn writing_mode_badge(focus_mode: bool, typewriter_mode: bool) -> Option<&'static str> {
+    match (focus_mode, typewriter_mode) {
+        (true, true) => Some(WRITING_MODES_BADGE_LABEL),
+        (true, false) => Some(FOCUS_MODE_BADGE_LABEL),
+        (false, true) => Some(TYPEWRITER_MODE_BADGE_LABEL),
+        (false, false) => None,
+    }
+}
+
 /// Label for the theme toggle in the current mode.
 pub const fn theme_toggle_label(mode: ThemeMode) -> &'static str {
     match mode {
@@ -83,10 +104,12 @@ pub const fn theme_toggle_label(mode: ThemeMode) -> &'static str {
     }
 }
 
-/// Focus handles for the three status-bar controls so the shared focus-ring
+/// Focus handles for the status-bar controls so the shared focus-ring
 /// tokens apply uniformly.
 #[derive(Debug, Clone)]
 pub struct StatusbarFocusHandles {
+    /// `☰` sidebar toggle button.
+    pub sidebar_toggle: FocusHandle,
     /// `</> 源码模式` button.
     pub source_toggle: FocusHandle,
     /// Light/dark theme toggle button.
@@ -98,7 +121,9 @@ pub struct StatusbarFocusHandles {
 /// View-model passed from the workspace to the status-bar renderer.
 #[derive(Debug, Clone, Copy)]
 pub struct StatusbarModel<'a> {
-    /// Whether the canvas is currently in Source mode.
+    /// Whether the left sidebar is expanded.
+    pub sidebar_visible: bool,
+    /// Whether the editor canvas is currently in Source mode.
     pub source_mode: bool,
     /// Current theme mode.
     pub theme_mode: ThemeMode,
@@ -108,6 +133,10 @@ pub struct StatusbarModel<'a> {
     pub stats_open: bool,
     /// Latest non-fatal file error, shown inline in the middle.
     pub error: Option<&'a str>,
+    /// Focus mode is active (mirrored from the editor).
+    pub focus_mode: bool,
+    /// Typewriter mode is active (mirrored from the editor).
+    pub typewriter_mode: bool,
 }
 
 fn hsla(color: Color) -> Hsla {
@@ -181,18 +210,20 @@ fn status_button(
 }
 
 /// Renders the minimal status bar.
-pub fn render_statusbar<FS, FT, FW>(
+pub fn render_statusbar<FS, FT, FW, FB>(
     theme: &ThemeTokens,
     model: StatusbarModel<'_>,
     focus: &StatusbarFocusHandles,
+    on_toggle_sidebar: FB,
     on_toggle_source: FS,
     on_toggle_theme: FT,
     on_toggle_stats: FW,
-) -> impl IntoElement + use<FS, FT, FW>
+) -> impl IntoElement + use<FS, FT, FW, FB>
 where
     FS: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     FT: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     FW: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    FB: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
     let spacing = &theme.spacing;
     let typo = &theme.typography;
@@ -206,6 +237,14 @@ where
         .items_center()
         .gap(px(spacing.xs))
         .flex_shrink_0()
+        .child(status_button(
+            theme,
+            "status-toggle-sidebar",
+            SharedString::from(SIDEBAR_TOGGLE_LABEL),
+            &focus.sidebar_toggle,
+            model.sidebar_visible,
+            on_toggle_sidebar,
+        ))
         .child(status_button(
             theme,
             "status-toggle-source",
@@ -223,10 +262,21 @@ where
             on_toggle_theme,
         ));
 
+    let writing_badge = writing_mode_badge(model.focus_mode, model.typewriter_mode).map(|label| {
+        div()
+            .px(px(spacing.xs))
+            .text_size(px(typo.font_size_caption))
+            .font(ui_font(theme, typo.font_weight_medium))
+            .text_color(text_secondary)
+            .child(label)
+    });
+
     let right = div()
         .flex()
         .items_center()
+        .gap(px(spacing.xs))
         .flex_shrink_0()
+        .when_some(writing_badge, |row, badge| row.child(badge))
         .child(status_button(
             theme,
             "status-toggle-stats",
@@ -372,7 +422,16 @@ mod tests {
     }
 
     #[test]
+    fn writing_mode_badge_is_compact_and_only_shown_while_active() {
+        assert_eq!(writing_mode_badge(false, false), None);
+        assert_eq!(writing_mode_badge(true, false), Some("专注"));
+        assert_eq!(writing_mode_badge(false, true), Some("打字机"));
+        assert_eq!(writing_mode_badge(true, true), Some("专注 · 打字机"));
+    }
+
+    #[test]
     fn statusbar_labels_match_contract() {
+        assert_eq!(SIDEBAR_TOGGLE_LABEL, "☰");
         assert_eq!(SOURCE_TOGGLE_LABEL, "</> 源码模式");
         assert!(theme_toggle_label(ThemeMode::Light).contains('亮'));
         assert!(theme_toggle_label(ThemeMode::Dark).contains('暗'));

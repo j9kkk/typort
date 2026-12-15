@@ -95,6 +95,17 @@ pub fn pick_open_file() -> Option<PathBuf> {
         .pick_file()
 }
 
+/// Title of the workspace folder picker.
+pub const OPEN_FOLDER_DIALOG_TITLE: &str = "打开文件夹";
+
+/// Native directory picker used by `OpenFolder` (`Mod+Shift+O`) and the
+/// sidebar empty-state guidance button to choose the workspace root.
+pub fn pick_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(OPEN_FOLDER_DIALOG_TITLE)
+        .pick_folder()
+}
+
 /// Native "Save As" dialog pre-filled with `default_name`.
 pub fn pick_save_file(default_name: &str) -> Option<PathBuf> {
     let path = rfd::FileDialog::new()
