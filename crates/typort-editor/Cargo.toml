@@ -1,0 +1,18 @@
+[package]
+name = "typort-editor"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# M1-1 only wires the crate graph; `gpui`, `typort-core` and `typort-theme`
+# are consumed by the M1-3 editor modules.
+[lints.cargo]
+unused_dependencies = "allow"
+
+[dependencies]
+gpui.workspace = true
+typort-core.workspace = true
+typort-theme.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "typort-theme"
+version.workspace = true
+edition.workspace = true
+description = "Global semantic theme tokens for Typort (Github Light / Night Dark)"
+publish = false
+
+[lints]
+workspace = true

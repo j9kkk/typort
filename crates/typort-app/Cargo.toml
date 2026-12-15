@@ -1,0 +1,25 @@
+[package]
+name = "typort-app"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# M1-1 boots the native platform loop only; the remaining workspace crates are
+# linked here so the dependency DAG matches docs/ARCHITECTURE.md from day one.
+[lints.cargo]
+unused_dependencies = "allow"
+
+[[bin]]
+name = "typort"
+path = "src/main.rs"
+
+[dependencies]
+# GPUI's Linux backend only registers Wayland/X11 compositors when the
+# corresponding features are on, and macOS text shaping needs `font-kit`.
+gpui_platform = { workspace = true, features = ["wayland", "x11", "font-kit"] }
+typort-core.workspace = true
+typort-editor.workspace = true
+typort-theme.workspace = true

@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/typort-core",
+    "crates/typort-theme",
+    "crates/typort-editor",
+    "crates/typort-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+# Native UI stack (docs/ARCHITECTURE.md §3)
+gpui = "0.3"
+gpui_platform = "0.3"
+
+# Text, Markdown and syntax highlighting stack (pure Rust)
+ropey = "1"
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+
+# Native desktop services
+rfd = "0.15"
+arboard = "3"
+
+# Config and theme persistence
+serde = "1"
+toml = "0.8"
+
+# Workspace crates: typort-app -> typort-editor -> (typort-core, typort-theme)
+typort-core = { path = "crates/typort-core" }
+typort-theme = { path = "crates/typort-theme" }
+typort-editor = { path = "crates/typort-editor" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# `rfd`, `arboard`, `serde`, `toml` and `syntect` are pinned at the workspace
+# level per docs/ARCHITECTURE.md §3 before their M1-3/M1-4 consumers land.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+# Keep dev/test builds fast and memory-bounded on amd-server (docs/BUILD_ENV.md).
+[profile.dev]
+lto = false
+
+[profile.test]
+lto = false
+
+[profile.release]
+lto = "thin"
