@@ -1,0 +1,13 @@
+# Rust build artifacts
+/target
+**/target/
+
+# git worktrees managed by Kanban
+/.worktrees/
+.worktrees/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~
