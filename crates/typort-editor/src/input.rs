@@ -153,6 +153,14 @@ pub fn replace_text_input(state: &mut EditorState, range_utf16: Option<Range<usi
     replace_text(state, range_utf16, text);
 }
 
+/// Paste entry point: replace the selection (or active marked text) with the
+/// clipboard payload verbatim. Never goes through `auto_pair_char`, so pasting
+/// `(`, `"` or `*` inserts exactly those characters just like the context-menu
+/// Paste action.
+pub fn paste_text(state: &mut EditorState, text: &str) {
+    replace_text(state, None, text);
+}
+
 /// Replace and mark text for an IME pre-edit update
 /// (`replace_and_mark_text_in_range`).
 pub fn replace_and_mark_text(
@@ -334,7 +342,9 @@ impl EntityInputHandler for EditorView {
 
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = item.text() {
-            self.replace_text_in_range(None, &text, window, cx);
+            paste_text(&mut self.state, &text);
+            self.after_edit(cx);
+            window.notify_text_input_changed(&self.focus_handle);
         }
     }
 }

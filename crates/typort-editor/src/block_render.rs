@@ -591,6 +591,39 @@ pub fn search_highlight_color(active: bool, theme: &ThemeTokens) -> Color {
     }
 }
 
+fn ranges_overlap(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+/// Resolve decoration search ranges into paint runs, emitting each region
+/// exactly once.
+///
+/// `search_matches` already contains the active match, so painting both the
+/// regular run and the active run for the same range would alpha-blend two
+/// translucent `ThemeTokens` colors and drift away from the token palette.
+/// Any regular range overlapping `search_active` is skipped; the active range
+/// is emitted once with `search_match_active_bg`.
+pub fn search_highlight_runs(
+    search_matches: &[Range<usize>],
+    search_active: Option<Range<usize>>,
+    theme: &ThemeTokens,
+) -> Vec<(Range<usize>, Color)> {
+    let mut runs = Vec::with_capacity(search_matches.len() + usize::from(search_active.is_some()));
+    for range in search_matches {
+        if search_active
+            .as_ref()
+            .is_some_and(|active| ranges_overlap(range, active))
+        {
+            continue;
+        }
+        runs.push((range.clone(), search_highlight_color(false, theme)));
+    }
+    if let Some(active) = search_active {
+        runs.push((active, search_highlight_color(true, theme)));
+    }
+    runs
+}
+
 /// Map document search matches into one Live-preview block's display byte
 /// space, so concealed syntax markers do not shift the highlight.
 pub fn search_highlights_for_block(
@@ -900,15 +933,14 @@ impl Element for RowElement {
             stamp: 0,
         });
 
-        let mut search_highlights: Vec<(Range<usize>, Hsla)> = decorations
-            .search_matches
-            .iter()
-            .cloned()
-            .map(|range| (range, to_hsla(search_highlight_color(false, &theme))))
-            .collect();
-        if let Some(active) = decorations.search_active.clone() {
-            search_highlights.push((active, to_hsla(search_highlight_color(true, &theme))));
-        }
+        let search_highlights: Vec<(Range<usize>, Hsla)> = search_highlight_runs(
+            &decorations.search_matches,
+            decorations.search_active.clone(),
+            &theme,
+        )
+        .into_iter()
+        .map(|(range, color)| (range, to_hsla(color)))
+        .collect();
 
         let rendered = RenderedRow {
             lines,

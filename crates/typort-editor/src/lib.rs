@@ -26,7 +26,8 @@ pub use actions::{
 };
 pub use block_render::{
     RowDecorations, RowElement, RowKind, RowVisual, SearchHighlights, VisualLine, VisualSpan,
-    apply_focus_dim, build_block_row_visual, search_highlight_color, search_highlights_for_block,
+    apply_focus_dim, build_block_row_visual, search_highlight_color, search_highlight_runs,
+    search_highlights_for_block,
 };
 pub use context_menu::{
     CONTEXT_MENU_MIN_WIDTH, ContextMenuAction, ContextMenuChecked, ContextMenuController,
@@ -35,11 +36,12 @@ pub use context_menu::{
 };
 pub use highlight::{HighlightSpan, SyntaxClass, highlight_code};
 pub use input::{
-    ImeState, bytes_range_to_utf16, marked_text_utf16, replace_and_mark_text, replace_text,
-    replace_text_input, selected_text_utf16, text_for_utf16_range, unmark_text,
+    ImeState, bytes_range_to_utf16, marked_text_utf16, paste_text, replace_and_mark_text,
+    replace_text, replace_text_input, selected_text_utf16, text_for_utf16_range, unmark_text,
     utf16_range_to_bytes,
 };
 pub use source_render::{build_source_row_visual, search_highlights_for_source_line};
 pub use view::{
-    EditorEvent, EditorState, EditorView, ScrollAnchor, ViewMode, typewriter_scroll_target,
+    EditorEvent, EditorState, EditorView, ScrollAnchor, ViewMode, live_viewport_offset,
+    typewriter_scroll_target,
 };

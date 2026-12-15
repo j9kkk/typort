@@ -426,9 +426,9 @@ use typort_core::{SearchOptions, find_all};
 use typort_editor::{
     CONTEXT_MENU_MIN_WIDTH, ContextMenuAction, ContextMenuController, ContextMenuState,
     EditorEvent, MenuEntry, apply_focus_dim, build_block_row_visual, context_menu_checked,
-    context_menu_entries, context_menu_shortcut, context_menu_style, replace_text_input,
-    search_highlight_color, search_highlights_for_block, search_highlights_for_source_line,
-    typewriter_scroll_target,
+    context_menu_entries, context_menu_shortcut, context_menu_style, live_viewport_offset,
+    paste_text, replace_text_input, search_highlight_color, search_highlight_runs,
+    search_highlights_for_block, search_highlights_for_source_line, typewriter_scroll_target,
 };
 
 #[test]
@@ -854,4 +854,179 @@ fn context_menu_entries_style_and_lifecycle_follow_theme_tokens() {
     assert!(controller.close());
     assert!(!controller.is_open());
     assert!(!controller.close());
+}
+
+#[test]
+fn typewriter_center_request_stays_pending_until_row_is_laid_out() {
+    let doc = "one\n\ntwo\n\nthree";
+    let mut s = state(doc);
+    let second = doc.find("two").unwrap();
+    s.set_selection(Selection::collapsed(second));
+
+    // Selecting while typewriter mode is off never arms a request.
+    assert!(!s.typewriter_center_pending());
+    assert!(!s.resolve_typewriter_center(true));
+
+    // Turning typewriter mode on arms a request that stays pending until the
+    // target row has been laid out (prepaint), then resolves exactly once.
+    s.set_typewriter_mode(true);
+    assert!(s.typewriter_center_pending());
+    assert!(!s.resolve_typewriter_center(false));
+    assert!(s.typewriter_center_pending());
+    assert!(s.resolve_typewriter_center(true));
+    assert!(!s.typewriter_center_pending());
+    assert!(!s.resolve_typewriter_center(true));
+
+    // Enter that adds a new block re-arms the request; the new row is not in
+    // the layout cache yet, so it waits until prepaint reports the row ready.
+    s.set_selection(Selection::collapsed(s.text().len()));
+    assert!(s.resolve_typewriter_center(true));
+    s.insert_newline();
+    assert!(s.typewriter_center_pending());
+    assert!(!s.resolve_typewriter_center(false));
+    assert!(s.resolve_typewriter_center(true));
+
+    // scroll_to_byte(_, true) moves the caret and requests recentring;
+    // scroll_to_byte(_, false) only scrolls and leaves the request untouched.
+    let target = s.text().find("one").unwrap();
+    s.scroll_to_byte(target, true);
+    assert!(s.typewriter_center_pending());
+    assert!(s.resolve_typewriter_center(true));
+    s.scroll_to_byte(target, false);
+    assert!(!s.typewriter_center_pending());
+
+    // Mode switches re-arm; disabling typewriter mode cancels the request.
+    s.set_selection(Selection::collapsed(s.text().len()));
+    assert!(s.resolve_typewriter_center(true));
+    s.toggle_source_mode();
+    assert!(s.typewriter_center_pending());
+    assert!(s.resolve_typewriter_center(true));
+    s.set_typewriter_mode(false);
+    assert!(!s.typewriter_center_pending());
+    assert!(!s.resolve_typewriter_center(true));
+    assert!(s.toggle_typewriter_mode());
+    assert!(s.typewriter_center_pending());
+    assert!(!s.toggle_typewriter_mode());
+    assert!(!s.typewriter_center_pending());
+}
+
+#[test]
+fn live_viewport_offset_clamps_end_of_list_to_last_block() {
+    let doc = "first\n\nsecond\n\nthird\n";
+    let mut s = state(doc);
+    let last_start = s.ast().blocks.last().unwrap().range.start;
+    {
+        let blocks = &s.ast().blocks;
+        assert!(blocks.len() >= 3);
+        assert_eq!(live_viewport_offset(blocks, 0), blocks[0].range.start);
+        assert_eq!(live_viewport_offset(blocks, blocks.len() - 1), last_start);
+        // GPUI reports item_ix == blocks.len() when scrolled to the very
+        // bottom; the reported offset must clamp to the last block instead of
+        // byte 0.
+        assert_eq!(live_viewport_offset(blocks, blocks.len()), last_start);
+        assert_ne!(live_viewport_offset(blocks, blocks.len()), 0);
+        assert_eq!(live_viewport_offset(blocks, blocks.len() + 7), last_start);
+    }
+    // Empty document has no block to report.
+    assert_eq!(live_viewport_offset(&[], 0), 0);
+
+    // The pure state path stays consistent with the clamped offset.
+    let _ = s.poll_viewport_event();
+    let count = s.ast().blocks.len();
+    let offset = live_viewport_offset(&s.ast().blocks, count);
+    s.set_viewport_byte_from_scroll(offset);
+    assert_eq!(s.poll_viewport_event(), Some(last_start));
+}
+
+#[test]
+fn closer_skip_advances_caret_without_dirtying_version_or_undo() {
+    let mut s = state("");
+    replace_text_input(&mut s, None, "(");
+    assert_eq!(s.text(), "()");
+    assert_eq!(s.selection(), Selection::collapsed(1));
+    assert_eq!(s.buffer().version(), 1);
+    assert_eq!(s.buffer().undo_len(), 1);
+
+    // Typing the closing symbol over the existing one only advances the caret:
+    // no version bump (file stays clean) and no empty undo transaction.
+    replace_text_input(&mut s, None, ")");
+    assert_eq!(s.text(), "()");
+    assert_eq!(s.selection(), Selection::collapsed(2));
+    assert_eq!(s.buffer().version(), 1);
+    assert_eq!(s.buffer().undo_len(), 1);
+
+    // A real edit afterwards still bumps version and undo as usual.
+    replace_text_input(&mut s, None, "x");
+    assert_eq!(s.text(), "()x");
+    assert_eq!(s.buffer().version(), 2);
+    assert_eq!(s.buffer().undo_len(), 2);
+}
+
+#[test]
+fn paste_never_triggers_auto_pair_completion() {
+    // Pasting an opening symbol inserts it verbatim (no paired close).
+    let mut s = state("");
+    paste_text(&mut s, "(");
+    assert_eq!(s.text(), "(");
+    assert_eq!(s.selection(), Selection::collapsed(1));
+    paste_text(&mut s, "\"");
+    assert_eq!(s.text(), "(\"");
+    assert_eq!(s.selection(), Selection::collapsed(2));
+
+    // Pasting over a selection replaces it verbatim without wrapping.
+    let mut t = state("word");
+    t.set_selection(Selection { anchor: 0, head: 4 });
+    paste_text(&mut t, "*");
+    assert_eq!(t.text(), "*");
+    assert_eq!(t.selection(), Selection::collapsed(1));
+    assert_eq!(t.buffer().undo_len(), 1);
+
+    // Typing still goes through auto-pair.
+    let mut typed = state("");
+    replace_text_input(&mut typed, None, "(");
+    assert_eq!(typed.text(), "()");
+    assert_eq!(typed.selection(), Selection::collapsed(1));
+}
+
+#[test]
+fn active_search_highlight_paints_once_with_emphasis_color() {
+    let theme = theme();
+    let matches = vec![0..4, 10..14, 20..24];
+    let runs = search_highlight_runs(&matches, Some(10..14), &theme);
+    assert_eq!(runs.len(), 3, "active hit must not add a duplicate run");
+    assert_eq!(
+        runs.iter().filter(|(range, _)| *range == (10..14)).count(),
+        1
+    );
+    for (range, color) in &runs {
+        if *range == (10..14) {
+            assert_eq!(*color, theme.search_match_active_bg);
+            assert_ne!(*color, theme.search_match_bg);
+        } else {
+            assert_eq!(*color, theme.search_match_bg);
+        }
+    }
+
+    // Without an active hit every match is a regular run.
+    let all_regular = search_highlight_runs(&matches, None, &theme);
+    assert_eq!(all_regular.len(), 3);
+    assert!(
+        all_regular
+            .iter()
+            .all(|(_, color)| *color == theme.search_match_bg)
+    );
+
+    // A regular hit overlapping the active range is suppressed as well, so
+    // semi-transparent tokens are never alpha-blended twice.
+    let overlapping = search_highlight_runs(&matches, Some(2..12), &theme);
+    assert_eq!(overlapping.len(), 2);
+    assert_eq!(
+        overlapping
+            .iter()
+            .filter(|(range, _)| *range == (2..12))
+            .count(),
+        1
+    );
+    assert!(overlapping.contains(&(20..24, theme.search_match_bg)));
+    assert!(overlapping.contains(&(2..12, theme.search_match_active_bg)));
 }

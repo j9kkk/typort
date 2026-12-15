@@ -19,7 +19,7 @@ use gpui::{
     anchored, deferred, div, list, point, px, size,
 };
 use typort_core::{
-    BlockKind, ByteOffset, DocumentAst, EditOp, InlineKind, InlineSpan, ProjectedBlock,
+    BlockKind, BlockNode, ByteOffset, DocumentAst, EditOp, InlineKind, InlineSpan, ProjectedBlock,
     SearchMatch, Selection, SmartEdit, TextBuffer, auto_pair_char, parse_document,
     project_document, smart_backspace, smart_enter, smart_tab,
 };
@@ -121,6 +121,19 @@ pub fn typewriter_scroll_target(
     raw.clamp(0.0, max_scroll)
 }
 
+/// Byte offset reported for a virtualized Live list whose top item is
+/// `item_ix`.
+///
+/// GPUI's `ListState::logical_scroll_top()` can report `item_ix ==
+/// blocks.len()` when scrolled to the very bottom; clamp such out-of-range
+/// indices to the last block instead of falling back to byte 0.
+pub fn live_viewport_offset(blocks: &[BlockNode], item_ix: usize) -> ByteOffset {
+    blocks
+        .get(item_ix)
+        .or_else(|| blocks.last())
+        .map_or(0, |block| block.range.start)
+}
+
 /// Pure editing state: one Rope truth source plus its derived AST/projection.
 pub struct EditorState {
     buffer: TextBuffer,
@@ -139,6 +152,7 @@ pub struct EditorState {
     pending_scroll: Option<ByteOffset>,
     viewport_byte: ByteOffset,
     last_reported_viewport_byte: Option<ByteOffset>,
+    pending_typewriter_center: bool,
 }
 
 impl EditorState {
@@ -164,6 +178,7 @@ impl EditorState {
             pending_scroll: None,
             viewport_byte: 0,
             last_reported_viewport_byte: None,
+            pending_typewriter_center: false,
         };
         state.refresh();
         state
@@ -233,12 +248,47 @@ impl EditorState {
 
     pub fn set_typewriter_mode(&mut self, enabled: bool) {
         self.typewriter_mode = enabled;
+        self.pending_typewriter_center = enabled;
     }
 
     /// Toggle typewriter mode and return its new state.
     pub fn toggle_typewriter_mode(&mut self) -> bool {
-        self.typewriter_mode = !self.typewriter_mode;
-        self.typewriter_mode
+        let enabled = !self.typewriter_mode;
+        self.set_typewriter_mode(enabled);
+        enabled
+    }
+
+    /// Whether a typewriter-centre request is still waiting for the target
+    /// row to be laid out (prepainted) before scrolling it to the centre line.
+    pub fn typewriter_center_pending(&self) -> bool {
+        self.pending_typewriter_center
+    }
+
+    /// Arm a typewriter-centre pass; a no-op while typewriter mode is off.
+    pub fn request_typewriter_center(&mut self) {
+        self.pending_typewriter_center = self.typewriter_mode;
+    }
+
+    /// Drop any outstanding typewriter-centre request.
+    pub fn cancel_typewriter_center(&mut self) {
+        self.pending_typewriter_center = false;
+    }
+
+    /// Resolve the pending typewriter-centre request once the target row has
+    /// been laid out (`row_ready`). Returns `true` exactly once per request.
+    pub fn resolve_typewriter_center(&mut self, row_ready: bool) -> bool {
+        if !self.pending_typewriter_center {
+            return false;
+        }
+        if !self.typewriter_mode {
+            self.pending_typewriter_center = false;
+            return false;
+        }
+        if !row_ready {
+            return false;
+        }
+        self.pending_typewriter_center = false;
+        true
     }
 
     /// Index of the block holding the caret, used by focus mode.
@@ -380,6 +430,7 @@ impl EditorState {
     pub fn set_mode(&mut self, mode: ViewMode) {
         self.mode = mode;
         self.sync_viewport_byte_from_caret();
+        self.request_typewriter_center();
     }
 
     pub fn toggle_source_mode(&mut self) -> ViewMode {
@@ -388,6 +439,7 @@ impl EditorState {
             ViewMode::Source => ViewMode::Live,
         };
         self.sync_viewport_byte_from_caret();
+        self.request_typewriter_center();
         self.mode
     }
 
@@ -403,6 +455,7 @@ impl EditorState {
         self.buffer.set_selection(selection);
         self.reproject();
         self.sync_viewport_byte_from_caret();
+        self.request_typewriter_center();
     }
 
     /// End an active IME composition, keeping its pre-edit text in the buffer
@@ -484,6 +537,7 @@ impl EditorState {
         self.ast = ast;
         self.projected = projected;
         self.sync_viewport_byte_from_caret();
+        self.request_typewriter_center();
     }
 
     /// Replace `range` in the buffer and restore `selection_after`.
@@ -517,8 +571,17 @@ impl EditorState {
     // ---- Editing ---------------------------------------------------------
 
     /// Apply a pure `smart_edit` proposal as one undoable edit.
+    ///
+    /// Closer-skip proposals (`auto_pair_char` stepping over an existing
+    /// closing symbol) carry an empty insert at the caret; they only move the
+    /// selection and must not bump `buffer.version()` or push an empty undo
+    /// transaction.
     pub(crate) fn apply_smart_edit(&mut self, edit: SmartEdit) {
         self.settle_ime();
+        if edit.op.range.is_empty() && edit.op.inserted.is_empty() {
+            self.set_selection(edit.selection);
+            return;
+        }
         let _ = self.buffer.apply_edit(edit.op);
         self.buffer.set_selection(edit.selection);
         self.refresh();
@@ -1075,12 +1138,7 @@ impl EditorView {
                     return;
                 }
                 let top = live_list_for_scroll.logical_scroll_top();
-                let offset = this
-                    .state
-                    .ast()
-                    .blocks
-                    .get(top.item_ix)
-                    .map_or(0, |block| block.range.start);
+                let offset = live_viewport_offset(&this.state.ast().blocks, top.item_ix);
                 this.state.set_viewport_byte_from_scroll(offset);
                 if let Some(offset) = this.state.poll_viewport_event() {
                     cx.emit(EditorEvent::ViewportByteChanged(offset));
@@ -1164,10 +1222,9 @@ impl EditorView {
     }
 
     pub fn set_typewriter_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        // Arms/clears the deferred centre request; the scroll itself happens
+        // in `resolve_typewriter_center` once the caret row is laid out.
         self.state.set_typewriter_mode(enabled);
-        if enabled {
-            self.center_typewriter();
-        }
         cx.notify();
     }
 
@@ -1182,9 +1239,6 @@ impl EditorView {
     pub fn scroll_to_byte(&mut self, offset: ByteOffset, select: bool, cx: &mut Context<Self>) {
         self.state.scroll_to_byte(offset, select);
         self.apply_pending_scroll();
-        if select {
-            self.center_typewriter();
-        }
         if let Some(offset) = self.state.poll_viewport_event() {
             cx.emit(EditorEvent::ViewportByteChanged(offset));
         }
@@ -1210,6 +1264,7 @@ impl EditorView {
         let Some(offset) = self.state.take_pending_scroll() else {
             return;
         };
+        let mut scrolled = false;
         match self.state.mode() {
             ViewMode::Live => {
                 if self.live_count > 0 {
@@ -1221,6 +1276,7 @@ impl EditorView {
                         item_ix,
                         offset_in_item: px(0.0),
                     });
+                    scrolled = true;
                 }
             }
             ViewMode::Source => {
@@ -1233,42 +1289,81 @@ impl EditorView {
                         item_ix,
                         offset_in_item: px(0.0),
                     });
+                    scrolled = true;
                 }
             }
         }
+        if scrolled {
+            // Row geometry recorded for the previous scroll offset is stale
+            // until the list lays out again; drop it so nothing (hit-testing,
+            // typewriter centring) measures against old coordinates.
+            self.layout_cache.clear();
+        }
     }
 
-    /// Typewriter mode: scroll the active list so the caret block sits on the
-    /// viewport's vertical centre line.
-    fn center_typewriter(&mut self) {
-        if !self.state.typewriter_mode() {
+    /// Resolve a pending typewriter-centre request.
+    ///
+    /// Runs from [`EditorInputElement::prepaint`] after the visible rows have
+    /// been laid out and recorded in `layout_cache`, so newly inserted
+    /// blocks/lines (Enter, cross-screen jumps, mode switches) are measured
+    /// with fresh geometry. If the caret row is not on screen yet, the list is
+    /// scrolled to it and the request stays pending for the next frame.
+    pub(crate) fn resolve_typewriter_center(&mut self, cx: &mut Context<Self>) {
+        if !self.state.typewriter_center_pending() {
             return;
         }
-        let (kind, list) = match self.state.mode() {
+        let (kind, list, item_ix, item_count) = match self.state.mode() {
             ViewMode::Live => {
                 let Some(block_index) = self.state.active_block_index() else {
+                    self.state.cancel_typewriter_center();
                     return;
                 };
-                (RowKind::LiveBlock(block_index), self.live_list.clone())
+                (
+                    RowKind::LiveBlock(block_index),
+                    self.live_list.clone(),
+                    block_index,
+                    self.live_count,
+                )
             }
             ViewMode::Source => {
                 let line = self
                     .state
                     .buffer()
                     .byte_to_line(self.state.selection().head);
-                (RowKind::SourceLine(line), self.source_list.clone())
+                (
+                    RowKind::SourceLine(line),
+                    self.source_list.clone(),
+                    line,
+                    self.source_count,
+                )
             }
         };
-        let viewport = list.viewport_bounds();
-        if viewport.size.height <= px(0.0) {
+        if item_count == 0 {
+            self.state.cancel_typewriter_center();
             return;
         }
-        let Some(row_bounds) = self
+        let viewport = list.viewport_bounds();
+        if viewport.size.height <= px(0.0) {
+            // Not laid out yet: keep the request pending for a later frame.
+            return;
+        }
+        let row_bounds = self
             .layout_cache
-            .with_rows(|rows| rows.get(&kind).map(|row| row.bounds))
-        else {
+            .with_rows(|rows| rows.get(&kind).map(|row| row.bounds));
+        let Some(row_bounds) = row_bounds else {
+            // The caret row has not been laid out this frame (new block/line,
+            // cross-screen jump, or mode switch). Bring it into view so the
+            // next prepaint records fresh geometry, and stay pending.
+            list.scroll_to(ListOffset {
+                item_ix: item_ix.min(item_count - 1),
+                offset_in_item: px(0.0),
+            });
+            cx.notify();
             return;
         };
+        if !self.state.resolve_typewriter_center(true) {
+            return;
+        }
         let current_scroll = -list.scroll_px_offset_for_scrollbar().y;
         let block_top_in_doc = row_bounds.top() - viewport.top() + current_scroll;
         let max_scroll = list.max_offset_for_scrollbar().y;
@@ -1282,12 +1377,12 @@ impl EditorView {
         let delta = target - current_scroll.as_f32();
         if delta.abs() > 0.5 {
             list.scroll_by(px(delta));
+            cx.notify();
         }
     }
 
     pub(crate) fn after_edit(&mut self, cx: &mut Context<Self>) {
         self.sync_lists();
-        self.center_typewriter();
         if let Some(offset) = self.state.poll_viewport_event() {
             cx.emit(EditorEvent::ViewportByteChanged(offset));
         }
@@ -1610,12 +1705,7 @@ impl EditorView {
         let (byte_offset, offset_in_item) = match from {
             ViewMode::Live => {
                 let top = self.live_list.logical_scroll_top();
-                let byte = self
-                    .state
-                    .ast()
-                    .blocks
-                    .get(top.item_ix)
-                    .map_or(0, |block| block.range.start);
+                let byte = live_viewport_offset(&self.state.ast().blocks, top.item_ix);
                 (byte, top.offset_in_item)
             }
             ViewMode::Source => {
@@ -2180,6 +2270,10 @@ impl Element for EditorInputElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         self.child.prepaint(window, cx);
+        // Visible rows have now recorded fresh geometry in `layout_cache`;
+        // resolve any pending typewriter-centre request against it.
+        let view = self.view.clone();
+        view.update(cx, |view, cx| view.resolve_typewriter_center(cx));
     }
 
     fn paint(
