@@ -1110,3 +1110,144 @@ fn read_rejects_invalid_utf8_and_missing_files() {
     assert!(read_file(dir.join("missing.md")).is_err());
     fs::remove_dir_all(&dir).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// buffer.rs — UTF-8 byte offsets on CJK / Emoji (R1 regression)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cjk_insert_at_nonzero_byte_offset_and_undo() {
+    let mut buffer = TextBuffer::from_str("你好");
+    buffer.set_selection(Selection::collapsed(3));
+    buffer.apply_edit(EditOp::insert(3, "X"));
+    assert_eq!(buffer.text(), "你X好");
+    assert_eq!(buffer.selection(), Selection::collapsed(4));
+    assert_eq!(buffer.undo().unwrap(), Selection::collapsed(3));
+    assert_eq!(buffer.text(), "你好");
+    assert!(buffer.redo().is_some());
+    assert_eq!(buffer.text(), "你X好");
+}
+
+#[test]
+fn cjk_insert_before_ascii_keeps_offset_alignment() {
+    let mut buffer = TextBuffer::from_str("你好abcdef");
+    // "你好" = 0..6, so byte offset 6 sits before 'a'.
+    let inverse = buffer.apply_edit(EditOp::insert(6, "X"));
+    assert_eq!(buffer.text(), "你好Xabcdef");
+    assert_eq!(inverse, EditOp::delete(6..7));
+    buffer.undo().unwrap();
+    assert_eq!(buffer.text(), "你好abcdef");
+}
+
+#[test]
+fn cjk_delete_nonzero_byte_range_and_undo() {
+    let mut buffer = TextBuffer::from_str("你好世界");
+    // "你"=0..3, "好"=3..6, "世"=6..9, "界"=9..12; remove "世".
+    let inverse = buffer.apply_edit(EditOp::delete(6..9));
+    assert_eq!(buffer.text(), "你好界");
+    assert_eq!(inverse, EditOp::insert(6, "世"));
+    buffer.undo().unwrap();
+    assert_eq!(buffer.text(), "你好世界");
+    buffer.redo().unwrap();
+    assert_eq!(buffer.text(), "你好界");
+}
+
+#[test]
+fn cjk_replace_with_emoji_and_undo_redo() {
+    let mut buffer = TextBuffer::from_str("前缀中文后缀");
+    // "前缀" = 0..6, "中文" = 6..12, "后缀" = 12..18
+    let inverse = buffer.apply_edit(EditOp::replace(6..12, "😀"));
+    assert_eq!(buffer.text(), "前缀😀后缀");
+    assert_eq!(inverse, EditOp::replace(6..10, "中文"));
+    assert_eq!(buffer.selection(), Selection::collapsed(10));
+    buffer.undo().unwrap();
+    assert_eq!(buffer.text(), "前缀中文后缀");
+    buffer.redo().unwrap();
+    assert_eq!(buffer.text(), "前缀😀后缀");
+}
+
+#[test]
+fn ascii_insert_cjk_then_undo_restores_exact_text() {
+    let mut buffer = TextBuffer::from_str("abcdef");
+    buffer.apply_edit(EditOp::insert(0, "你"));
+    assert_eq!(buffer.text(), "你abcdef");
+    assert_eq!(buffer.selection(), Selection::collapsed(3));
+    buffer.undo().unwrap();
+    assert_eq!(buffer.text(), "abcdef");
+}
+
+#[test]
+fn emoji_insert_at_nonzero_offset_and_undo() {
+    let mut buffer = TextBuffer::from_str("ab😀cd");
+    // "ab" = 0..2, 😀 = 2..6, "cd" = 6..8
+    buffer.apply_edit(EditOp::insert(6, "好"));
+    assert_eq!(buffer.text(), "ab😀好cd");
+    assert_eq!(buffer.selection(), Selection::collapsed(9));
+    buffer.undo().unwrap();
+    assert_eq!(buffer.text(), "ab😀cd");
+}
+
+#[test]
+fn cjk_typing_merges_within_500ms_and_undoes_as_one_transaction() {
+    let mut buffer = TextBuffer::from_str("");
+    buffer.apply_edit_at(EditOp::insert(0, "你"), 0);
+    buffer.apply_edit_at(EditOp::insert(3, "好"), 300);
+    buffer.apply_edit_at(EditOp::insert(6, "世"), 800);
+    assert_eq!(buffer.text(), "你好世");
+    assert_eq!(buffer.undo_len(), 1);
+    assert_eq!(buffer.undo().unwrap(), Selection::collapsed(0));
+    assert_eq!(buffer.text(), "");
+    assert!(buffer.redo().is_some());
+    assert_eq!(buffer.text(), "你好世");
+}
+
+#[test]
+fn cjk_typing_splits_after_500ms_gap() {
+    let mut buffer = TextBuffer::from_str("");
+    buffer.apply_edit_at(EditOp::insert(0, "你"), 0);
+    buffer.apply_edit_at(EditOp::insert(3, "好"), 501);
+    assert_eq!(buffer.undo_len(), 2);
+    buffer.undo().unwrap();
+    assert_eq!(buffer.text(), "你");
+    buffer.undo().unwrap();
+    assert_eq!(buffer.text(), "");
+}
+
+#[test]
+fn mixed_ascii_cjk_emoji_edits_roundtrip_through_undo_redo() {
+    let mut buffer = TextBuffer::from_str("start");
+    buffer.apply_edit(EditOp::insert(5, " 你好"));
+    buffer.apply_edit(EditOp::insert(12, "😀"));
+    buffer.apply_edit(EditOp::replace(0..5, "起"));
+    buffer.apply_edit(EditOp::delete(3..7));
+    assert_eq!(buffer.text(), "起好😀");
+    assert_eq!(buffer.undo_len(), 4);
+
+    for _ in 0..4 {
+        buffer.undo().unwrap();
+    }
+    assert_eq!(buffer.text(), "start");
+    for _ in 0..4 {
+        buffer.redo().unwrap();
+    }
+    assert_eq!(buffer.text(), "起好😀");
+}
+
+#[test]
+fn line_range_handles_cjk_and_crlf_without_copying_whole_document() {
+    let text = "你好\r\n世界\r\n😀\nlast";
+    let buffer = TextBuffer::from_str(text);
+    assert_eq!(buffer.line_range(0), 0..6);
+    assert_eq!(buffer.line_range(1), 8..14);
+    assert_eq!(buffer.line_range(2), 16..20);
+    assert_eq!(buffer.line_range(3), 21..25);
+    assert_eq!(buffer.line_range(99), 21..25);
+    // Long document smoke: line lookups stay correct at the tail.
+    let mut long = String::new();
+    for idx in 0..5000 {
+        long.push_str(&format!("行{idx}内容\n"));
+    }
+    let long_buffer = TextBuffer::from_str(&long);
+    let last_start = long.find("行4999内容").unwrap();
+    assert_eq!(long_buffer.line_range(4999), last_start..long.len() - 1);
+}

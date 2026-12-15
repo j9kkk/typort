@@ -126,14 +126,14 @@ impl TextBuffer {
         } else {
             self.rope.len_bytes()
         };
-        let text = self.rope.to_string();
         let mut end = raw_end;
         if idx + 1 < self.rope.len_lines() {
             // Trim the line ending (LF or CRLF) before the next line begins.
-            if end > start && text.as_bytes()[end - 1] == b'\n' {
+            // `Rope::byte` is O(log N), avoiding a full document copy.
+            if end > start && self.rope.byte(end - 1) == b'\n' {
                 end -= 1;
             }
-            if end > start && text.as_bytes()[end - 1] == b'\r' {
+            if end > start && self.rope.byte(end - 1) == b'\r' {
                 end -= 1;
             }
         }
@@ -217,22 +217,21 @@ impl TextBuffer {
         };
 
         let removed_is_empty = normalized.range.is_empty();
-        let removed = self
-            .rope
-            .slice(normalized.range.start..normalized.range.end)
-            .to_string();
+        // `ropey` indexing is char-based; translate UTF-8 byte offsets first.
+        let char_start = self.rope.byte_to_char(normalized.range.start);
+        let char_end = self.rope.byte_to_char(normalized.range.end);
+        let removed = self.rope.slice(char_start..char_end).to_string();
         let inverse = EditOp {
             range: normalized.range.start..normalized.range.start + normalized.inserted.len(),
             inserted: removed,
         };
         let selection_before = self.selection;
 
-        if !normalized.range.is_empty() {
-            self.rope.remove(normalized.range.clone());
+        if char_end > char_start {
+            self.rope.remove(char_start..char_end);
         }
         if !normalized.inserted.is_empty() {
-            self.rope
-                .insert(normalized.range.start, &normalized.inserted);
+            self.rope.insert(char_start, &normalized.inserted);
         }
         self.version += 1;
 
@@ -276,12 +275,14 @@ impl TextBuffer {
         let len = self.rope.len_bytes();
         let start = snap_byte(&self.rope, op.range.start.min(len));
         let end = snap_byte(&self.rope, op.range.end.min(len)).max(start);
-        if !op.inserted.is_empty() {
-            self.rope.insert(start, &op.inserted);
+        // Translate byte offsets to char indices before touching the Rope.
+        let char_start = self.rope.byte_to_char(start);
+        let char_end = self.rope.byte_to_char(end);
+        if char_end > char_start {
+            self.rope.remove(char_start..char_end);
         }
-        if end > start {
-            self.rope
-                .remove(start + op.inserted.len()..end + op.inserted.len());
+        if !op.inserted.is_empty() {
+            self.rope.insert(char_start, &op.inserted);
         }
     }
 }
