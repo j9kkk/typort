@@ -34,7 +34,8 @@ pub struct WorkspaceHit {
 /// Recursively scan `root` for directories and `.md`/`.markdown` files.
 ///
 /// Hidden entries (leading `.`, which includes `.git`) as well as `target`
-/// and `node_modules` directories are skipped. Entries are sorted with
+/// and `node_modules` directories are skipped. Directory symlinks are not
+/// followed, so cyclic links cannot recurse forever. Entries are sorted with
 /// directories first, then by name (case-insensitive, deterministic tie-break).
 pub fn scan_markdown_tree(root: &Path) -> io::Result<Vec<FileEntry>> {
     scan_dir(root)
@@ -50,7 +51,19 @@ fn scan_dir(dir: &Path) -> io::Result<Vec<FileEntry>> {
         }
         let path = entry.path();
         let file_type = entry.file_type()?;
-        let is_dir = file_type.is_dir() || path.is_dir();
+        let is_dir = if file_type.is_dir() {
+            true
+        } else if file_type.is_symlink() {
+            // Never descend into directory symlinks: a link to an ancestor
+            // directory would otherwise recurse without bound.
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => continue,
+                Ok(meta) if meta.is_file() && is_markdown_file(&name) => false,
+                _ => continue,
+            }
+        } else {
+            false
+        };
         if is_dir {
             if SKIP_DIRS.contains(&name.as_str()) {
                 continue;
@@ -92,6 +105,10 @@ fn is_markdown_file(name: &str) -> bool {
 
 /// Search every Markdown file under `root` and return at most `max_hits`
 /// matches in deterministic tree order.
+///
+/// A missing or unreadable `root` is an error. Individual files that cannot
+/// be read (deleted mid-scan, permissions, non-UTF-8 content) are skipped so
+/// the remaining workspace is still searched.
 pub fn search_workspace(
     root: &Path,
     pattern: &str,
@@ -110,7 +127,9 @@ pub fn search_workspace(
 
     let mut hits = Vec::new();
     for path in files {
-        let text = fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
         let matches = find_all(&text, pattern, opts)?;
         for m in matches {
             if hits.len() >= max_hits {

@@ -551,3 +551,166 @@ fn auto_pair_char_wraps_selection_and_preserves_direction() {
     let sel = Selection { anchor: 0, head: 2 };
     assert!(auto_pair_char("hello", sel, ')').is_none());
 }
+
+// ---------------------------------------------------------------------------
+// R1 regression tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn smart_tab_preserves_crlf_and_roundtrips() {
+    let input = "- a\r\n- b";
+    let sel = Selection {
+        anchor: 0,
+        head: input.len(),
+    };
+    let edit = smart_tab(input, sel, false).unwrap();
+    let (text, selection) = apply(input, sel, edit);
+    assert_eq!(text, "  - a\r\n  - b");
+    assert_eq!(
+        selection,
+        Selection {
+            anchor: 2,
+            head: 12
+        }
+    );
+
+    let outdent = smart_tab(&text, selection, true).unwrap();
+    let (text, _) = apply(&text, selection, outdent);
+    assert_eq!(text, input);
+
+    // A caret/selection confined to the first CRLF line keeps its separator.
+    let edit = smart_tab(input, caret(0), false).unwrap();
+    let (text, _) = apply(input, caret(0), edit);
+    assert_eq!(text, "  - a\r\n- b");
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_markdown_tree_skips_directory_symlink_cycles() {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_dir("symlink-cycle");
+    write(&root.join("real/a.md"), "cat\n");
+    symlink(&root, root.join("real/loop")).unwrap();
+    symlink(root.join("real"), root.join("alias")).unwrap();
+
+    let tree = scan_markdown_tree(&root).unwrap();
+    let names: Vec<_> = tree.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
+    assert_eq!(names, vec![("real", true)]);
+    let children: Vec<_> = tree[0].children.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(children, vec!["a.md"]);
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn smart_edit_handles_cjk_emoji_and_non_boundary_offsets() {
+    let text = "你好😀";
+    assert_eq!(text.len(), 10);
+
+    // Non-boundary offsets snap down to a UTF-8 boundary instead of panicking.
+    assert!(smart_enter(text, caret(2)).is_none());
+    assert!(smart_backspace(text, caret(2)).is_none());
+
+    let edit = smart_enter("- 你", caret(3)).unwrap();
+    let (split, selection) = apply("- 你", caret(3), edit);
+    assert_eq!(split, "- \n- 你");
+    assert_eq!(selection, Selection::collapsed(5));
+
+    let edit = smart_tab("  - 你", caret(5), false).unwrap();
+    let (indented, selection) = apply("  - 你", caret(5), edit);
+    assert_eq!(indented, "    - 你");
+    assert_eq!(selection, Selection::collapsed(6));
+
+    // Non-collapsed selection wraps after snapping both endpoints.
+    let sel = Selection { anchor: 2, head: 7 };
+    let edit = auto_pair_char(text, sel, '(').unwrap();
+    let (wrapped, selection) = apply(text, sel, edit);
+    assert_eq!(wrapped, "(你好)😀");
+    assert_eq!(selection, Selection { anchor: 1, head: 7 });
+
+    // Out-of-bounds offsets clamp instead of panicking.
+    let edit = auto_pair_char(text, caret(999), '(').unwrap();
+    let (padded, selection) = apply(text, caret(999), edit);
+    assert_eq!(padded, "你好😀()");
+    assert_eq!(selection, Selection::collapsed(11));
+
+    let sel = Selection {
+        anchor: 100,
+        head: 200,
+    };
+    let edit = auto_pair_char(text, sel, '(').unwrap();
+    let (padded, selection) = apply(text, sel, edit);
+    assert_eq!(padded, "你好😀()");
+    assert_eq!(selection, Selection::collapsed(11));
+}
+
+#[test]
+fn smart_edit_edge_cases_follow_block_rules() {
+    // Empty items with trailing spaces exit through the end of the line.
+    let cases = [("-   ", ""), ("  -   ", ""), ("> -   ", "> "), (">   ", "")];
+    for (input, expected) in cases {
+        let edit = smart_enter(input, caret(input.len())).expect(input);
+        let (text, selection) = apply(input, caret(input.len()), edit);
+        assert_eq!(text, expected, "smart_enter input={input}");
+        assert_eq!(selection, caret(expected.len()));
+    }
+
+    // Backspace inside a quoted list only exits when the caret is at or after
+    // the list marker.
+    assert!(smart_backspace("> - ", caret(1)).is_none());
+    let edit = smart_backspace("> - ", caret(2)).unwrap();
+    let (text, selection) = apply("> - ", caret(2), edit);
+    assert_eq!(text, "> ");
+    assert_eq!(selection, caret(2));
+
+    let edit = smart_backspace("> -   ", caret(4)).unwrap();
+    let (text, selection) = apply("> -   ", caret(4), edit);
+    assert_eq!(text, "> ");
+    assert_eq!(selection, caret(2));
+
+    let edit = smart_backspace("-   ", caret(4)).unwrap();
+    let (text, _) = apply("-   ", caret(4), edit);
+    assert_eq!(text, "");
+
+    // Tab does not indent quoted list lines (that would break the quote).
+    assert!(smart_tab("> - item", caret(4), false).is_none());
+    assert!(smart_tab("> - item", caret(4), true).is_none());
+
+    // `- [ ]foo` is a bullet whose content starts with `[ ]`, not a task.
+    let edit = smart_enter("- [ ]foo", caret(8)).unwrap();
+    let (text, selection) = apply("- [ ]foo", caret(8), edit);
+    assert_eq!(text, "- [ ]foo\n- ");
+    assert_eq!(selection, caret(11));
+
+    // An apostrophe after a word character is a contraction, not a pair.
+    assert!(auto_pair_char("don", caret(3), '\'').is_none());
+    assert!(auto_pair_char("x2", caret(2), '\'').is_none());
+    let edit = auto_pair_char("", caret(0), '\'').unwrap();
+    let (text, selection) = apply("", caret(0), edit);
+    assert_eq!(text, "''");
+    assert_eq!(selection, caret(1));
+    // Skipping over an existing closing quote still works.
+    let edit = auto_pair_char("''", caret(1), '\'').unwrap();
+    let (text, selection) = apply("''", caret(1), edit);
+    assert_eq!(text, "''");
+    assert_eq!(selection, caret(2));
+}
+
+#[test]
+fn search_workspace_skips_non_utf8_files() {
+    let root = temp_dir("non-utf8");
+    write(&root.join("a_good.md"), "needle here\n");
+    fs::write(root.join("b_bad.md"), [0xffu8, 0xfe, 0x00]).unwrap();
+    write(&root.join("c_ok.md"), "needle too\n");
+
+    let hits = search_workspace(&root, "needle", SearchOptions::default(), 100).unwrap();
+    let names: Vec<_> = hits
+        .iter()
+        .map(|h| h.path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["a_good.md", "c_ok.md"]);
+    assert_eq!(hits.len(), 2);
+
+    fs::remove_dir_all(&root).unwrap();
+}
