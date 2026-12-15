@@ -135,6 +135,32 @@ pub fn replace_text(state: &mut EditorState, range_utf16: Option<Range<usize>>, 
     state.replace_with_selection(target, text, Selection::collapsed(caret));
 }
 
+/// Entry point for user typing (`EntityInputHandler::replace_text_in_range`).
+///
+/// Single ASCII characters typed while no IME composition is marked go
+/// through `typort_core::auto_pair_char` for paired-symbol completion; during
+/// IME pre-edit (`ime().is_marked()`) or when replacing an explicit range the
+/// plain [`replace_text`] path is taken so composition never mistriggers.
+pub fn replace_text_input(state: &mut EditorState, range_utf16: Option<Range<usize>>, text: &str) {
+    if range_utf16.is_none() && !state.ime().is_marked() {
+        let mut chars = text.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && state.insert_typed_char_or_pair(ch)
+        {
+            return;
+        }
+    }
+    replace_text(state, range_utf16, text);
+}
+
+/// Paste entry point: replace the selection (or active marked text) with the
+/// clipboard payload verbatim. Never goes through `auto_pair_char`, so pasting
+/// `(`, `"` or `*` inserts exactly those characters just like the context-menu
+/// Paste action.
+pub fn paste_text(state: &mut EditorState, text: &str) {
+    replace_text(state, None, text);
+}
+
 /// Replace and mark text for an IME pre-edit update
 /// (`replace_and_mark_text_in_range`).
 pub fn replace_and_mark_text(
@@ -243,7 +269,7 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        replace_text(&mut self.state, range_utf16, text);
+        replace_text_input(&mut self.state, range_utf16, text);
         self.after_edit(cx);
         window.notify_text_input_changed(&self.focus_handle);
     }
@@ -316,7 +342,9 @@ impl EntityInputHandler for EditorView {
 
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = item.text() {
-            self.replace_text_in_range(None, &text, window, cx);
+            paste_text(&mut self.state, &text);
+            self.after_edit(cx);
+            window.notify_text_input_changed(&self.focus_handle);
         }
     }
 }

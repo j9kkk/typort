@@ -386,6 +386,8 @@ impl WorkspaceView {
                 self.state.set_mode(mode);
                 cx.notify();
             }
+            // Reserved for M2-3 outline linkage; no shell behaviour yet.
+            EditorEvent::ViewportByteChanged(_) => {}
         }
     }
 

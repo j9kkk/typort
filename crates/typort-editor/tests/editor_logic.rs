@@ -418,3 +418,615 @@ fn ime_preedit_undo_semantics_from_editor_state() {
     assert_eq!(s.buffer().undo_len(), undo_before);
     assert!(!s.ime().is_marked());
 }
+
+// ---- M2-2: immersion modes, smart editing, search, context menu ----------
+
+use gpui::{point, px};
+use typort_core::{SearchOptions, find_all};
+use typort_editor::{
+    CONTEXT_MENU_MIN_WIDTH, ContextMenuAction, ContextMenuController, ContextMenuState,
+    EditorEvent, MenuEntry, apply_focus_dim, build_block_row_visual, context_menu_checked,
+    context_menu_entries, context_menu_shortcut, context_menu_style, live_viewport_offset,
+    paste_text, replace_text_input, search_highlight_color, search_highlight_runs,
+    search_highlights_for_block, search_highlights_for_source_line, typewriter_scroll_target,
+};
+
+#[test]
+fn focus_and_typewriter_modes_toggle_independently_and_stack() {
+    let mut s = state("one\n\ntwo\n");
+    assert!(!s.focus_mode());
+    assert!(!s.typewriter_mode());
+
+    assert!(s.toggle_focus_mode());
+    assert!(s.focus_mode());
+    assert!(!s.typewriter_mode());
+
+    assert!(s.toggle_typewriter_mode());
+    assert!(s.focus_mode());
+    assert!(s.typewriter_mode());
+
+    s.set_focus_mode(false);
+    assert!(!s.focus_mode());
+    assert!(s.typewriter_mode());
+
+    s.set_typewriter_mode(false);
+    s.set_focus_mode(true);
+    assert!(s.focus_mode());
+    assert!(!s.typewriter_mode());
+}
+
+#[test]
+fn focus_mode_dims_non_active_blocks_with_theme_token() {
+    let theme = theme();
+    let doc = "# Title\n\nFirst para\n\nSecond para\n";
+    let mut s = state(doc);
+    let first_start = doc.find("First").unwrap();
+    let second_start = doc.find("Second").unwrap();
+    s.set_selection(Selection::collapsed(first_start));
+
+    let active_index = s.active_block_index().unwrap();
+    let other_index = s.block_index_for_byte(second_start);
+    assert_ne!(active_index, other_index);
+
+    // Off: every block is fully opaque.
+    assert_eq!(s.block_opacity(active_index, &theme), 1.0);
+    assert_eq!(s.block_opacity(other_index, &theme), 1.0);
+
+    s.toggle_focus_mode();
+    assert_eq!(s.block_opacity(active_index, &theme), 1.0);
+    assert_eq!(
+        s.block_opacity(other_index, &theme),
+        theme.focus_dim_opacity
+    );
+
+    let ast = s.ast();
+    let active = build_block_row_visual(
+        &s.projected()[active_index],
+        &ast.blocks[active_index],
+        &theme,
+    );
+    let mut dimmed = build_block_row_visual(
+        &s.projected()[other_index],
+        &ast.blocks[other_index],
+        &theme,
+    );
+    let active_before = active.clone();
+    let original_color = dimmed.lines[0].spans[0].color;
+    let original_bg = dimmed.background;
+
+    apply_focus_dim(&mut dimmed, s.block_opacity(other_index, &theme));
+    assert_eq!(active, active_before);
+    assert_eq!(active.dim_opacity, 1.0);
+    assert_eq!(dimmed.dim_opacity, theme.focus_dim_opacity);
+    let dim_color = dimmed.lines[0].spans[0].color;
+    assert_eq!(dim_color.r, original_color.r);
+    assert_eq!(dim_color.g, original_color.g);
+    assert_eq!(dim_color.b, original_color.b);
+    let expected_alpha = (f32::from(original_color.a) * theme.focus_dim_opacity)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    assert_eq!(dim_color.a, expected_alpha);
+    assert!(dim_color.a < original_color.a);
+    if let (Some(before), Some(after)) = (original_bg, dimmed.background) {
+        assert!(after.a < before.a);
+    }
+}
+
+#[test]
+fn typewriter_scroll_target_centres_block_and_clamps_to_content() {
+    // Block centre at 550 in a 400px viewport -> scroll top 350.
+    assert!((typewriter_scroll_target(500.0, 100.0, 400.0, 2000.0) - 350.0).abs() < 1e-3);
+    // Near the top the target clamps to 0.
+    assert_eq!(typewriter_scroll_target(0.0, 40.0, 400.0, 2000.0), 0.0);
+    // Near the bottom it clamps to content_height - viewport_height.
+    assert_eq!(
+        typewriter_scroll_target(1900.0, 100.0, 400.0, 2000.0),
+        1600.0
+    );
+    // Content shorter than the viewport cannot scroll at all.
+    assert_eq!(typewriter_scroll_target(50.0, 20.0, 400.0, 300.0), 0.0);
+}
+
+#[test]
+fn scroll_to_byte_and_viewport_reporting_work_in_live_and_source_modes() {
+    let doc = "intro\n```\ncode line\nmore code\n```\noutro\n";
+    let target = doc.find("more code").unwrap();
+    let mut s = state(doc);
+
+    // Live mode: target inside the fenced code block (block index 1).
+    assert_eq!(s.mode(), ViewMode::Live);
+    assert_eq!(s.scroll_target_item(target), 1);
+    assert_eq!(
+        s.viewport_anchor_for_offset(target),
+        doc.find("```").unwrap()
+    );
+
+    s.scroll_to_byte(target, true);
+    assert_eq!(s.selection(), Selection::collapsed(target));
+    assert_eq!(s.pending_scroll(), Some(target));
+    assert_eq!(s.take_pending_scroll(), Some(target));
+    assert_eq!(s.take_pending_scroll(), None);
+    assert_eq!(s.poll_viewport_event(), Some(doc.find("```").unwrap()));
+    assert_eq!(s.poll_viewport_event(), None);
+
+    // Live: moving the caret inside the same block does not re-emit.
+    s.set_selection(Selection::collapsed(target + 1));
+    assert_eq!(s.poll_viewport_event(), None);
+    // Moving to outro changes the block.
+    let outro = doc.rfind("outro").unwrap();
+    s.set_selection(Selection::collapsed(outro));
+    assert_eq!(s.poll_viewport_event(), Some(outro));
+
+    // Source mode: same byte maps to source line 3 and its line start.
+    s.set_mode(ViewMode::Source);
+    assert_eq!(s.scroll_target_item(target), 3);
+    assert_eq!(
+        s.viewport_anchor_for_offset(target),
+        doc.find("more code").unwrap()
+    );
+    let _ = s.poll_viewport_event();
+    s.scroll_to_byte(target, true);
+    assert_eq!(s.selection(), Selection::collapsed(target));
+    assert_eq!(s.pending_scroll(), Some(target));
+    assert_eq!(
+        s.poll_viewport_event(),
+        Some(doc.find("more code").unwrap())
+    );
+
+    // select == false scrolls without moving the caret.
+    let caret_before = s.selection();
+    s.scroll_to_byte(outro, false);
+    assert_eq!(s.selection(), caret_before);
+    assert_eq!(s.pending_scroll(), Some(outro));
+    assert_eq!(s.poll_viewport_event(), Some(outro));
+
+    // Throttled viewport events also respond to pure scrolling.
+    s.set_viewport_byte_from_scroll(target);
+    assert_eq!(
+        s.poll_viewport_event(),
+        Some(doc.find("more code").unwrap())
+    );
+
+    // Event variant carries the byte offset.
+    let event = EditorEvent::ViewportByteChanged(42);
+    assert!(matches!(event, EditorEvent::ViewportByteChanged(42)));
+}
+
+#[test]
+fn search_highlights_map_to_live_display_and_source_line_ranges() {
+    let theme = theme();
+    let doc = "**bold** x\nsecond bold line\n";
+    let mut s = state(doc);
+    let matches = find_all(s.text(), "bold", SearchOptions::default()).unwrap();
+    assert_eq!(matches.len(), 2);
+    s.set_search_highlights(matches.clone(), Some(1));
+    assert_eq!(s.search_matches().len(), 2);
+    assert_eq!(s.active_search_index(), Some(1));
+
+    // Out-of-range active index is dropped.
+    s.set_search_highlights(matches.clone(), Some(9));
+    assert_eq!(s.active_search_index(), None);
+
+    s.set_search_highlights(matches.clone(), Some(0));
+    // Move the caret out of block 0 so Live preview conceals its `**`
+    // markers: buffer 2..6 -> display 0..4.
+    s.set_selection(Selection::collapsed(doc.len()));
+    let block0 = &s.projected()[0];
+    let live = search_highlights_for_block(block0, s.search_matches(), s.active_search_index());
+    assert_eq!(live.matches, vec![0..4]);
+    assert_eq!(live.active, Some(0..4));
+
+    let block1_index = s.block_index_for_byte(matches[1].range.start);
+    let block1 = &s.projected()[block1_index];
+    let other = search_highlights_for_block(block1, s.search_matches(), s.active_search_index());
+    let expected_local_start = matches[1].range.start - block1.block_range.start;
+    assert_eq!(
+        other.matches,
+        vec![expected_local_start..expected_local_start + 4]
+    );
+    assert_eq!(other.active, None);
+
+    // Source mode highlights in per-line local byte space.
+    s.set_mode(ViewMode::Source);
+    let line1 = matches[1].line;
+    let line_range = s.buffer().line_range(line1);
+    s.set_search_highlights(matches.clone(), Some(1));
+    let source_hl = search_highlights_for_source_line(&line_range, s.search_matches(), Some(1));
+    let line_local = matches[1].range.start - line_range.start;
+    assert_eq!(source_hl.matches, vec![line_local..line_local + 4]);
+    assert_eq!(source_hl.active, Some(line_local..line_local + 4));
+
+    // Colors come straight from ThemeTokens.
+    assert_eq!(search_highlight_color(false, &theme), theme.search_match_bg);
+    assert_eq!(
+        search_highlight_color(true, &theme),
+        theme.search_match_active_bg
+    );
+}
+
+#[test]
+fn smart_enter_continues_list_and_quote_and_exits_empty_items() {
+    let mut s = state("- one");
+    s.set_selection(Selection::collapsed(s.text().len()));
+    s.insert_newline();
+    assert_eq!(s.text(), "- one\n- ");
+    assert_eq!(s.selection(), Selection::collapsed(s.text().len()));
+
+    s.insert_newline();
+    assert_eq!(s.text(), "- one\n");
+
+    let mut ordered = state("1. first");
+    ordered.set_selection(Selection::collapsed(ordered.text().len()));
+    ordered.insert_newline();
+    assert_eq!(ordered.text(), "1. first\n2. ");
+
+    let mut quote = state("> quoted");
+    quote.set_selection(Selection::collapsed(quote.text().len()));
+    quote.insert_newline();
+    assert_eq!(quote.text(), "> quoted\n> ");
+}
+
+#[test]
+fn smart_tab_and_backspace_edit_blocks() {
+    let mut s = state("- one");
+    s.set_selection(Selection::collapsed(s.text().len()));
+    assert!(s.indent_line());
+    assert_eq!(s.text(), "  - one");
+    assert!(s.outdent_line());
+    assert_eq!(s.text(), "- one");
+    // Plain paragraphs have no list prefix to indent.
+    let mut plain = state("plain");
+    plain.set_selection(Selection::collapsed(plain.text().len()));
+    assert!(!plain.indent_line());
+    assert_eq!(plain.text(), "plain");
+
+    // Backspace on an empty list item exits the block.
+    let mut empty = state("one\n- ");
+    empty.set_selection(Selection::collapsed(empty.text().len()));
+    empty.backspace();
+    assert_eq!(empty.text(), "one\n");
+    assert_eq!(empty.selection(), Selection::collapsed(4));
+
+    // Backspace between an adjacent empty pair removes both characters.
+    let mut pair = state("()");
+    pair.set_selection(Selection::collapsed(1));
+    pair.backspace();
+    assert_eq!(pair.text(), "");
+    assert_eq!(pair.selection(), Selection::collapsed(0));
+}
+
+#[test]
+fn auto_pair_typing_wraps_skips_and_guards_ime_preedit() {
+    // Typing an opening symbol inserts the pair with the caret in the middle.
+    let mut s = state("");
+    replace_text_input(&mut s, None, "(");
+    assert_eq!(s.text(), "()");
+    assert_eq!(s.selection(), Selection::collapsed(1));
+    // Typing the closing symbol skips over the existing one.
+    replace_text_input(&mut s, None, ")");
+    assert_eq!(s.text(), "()");
+    assert_eq!(s.selection(), Selection::collapsed(2));
+
+    // Typing an opening symbol over a selection wraps it.
+    let mut wrap = state("word");
+    wrap.set_selection(Selection { anchor: 0, head: 4 });
+    replace_text_input(&mut wrap, None, "(");
+    assert_eq!(wrap.text(), "(word)");
+    assert_eq!(wrap.selection(), Selection { anchor: 1, head: 5 });
+
+    // IME pre-edit: marking text disables auto-pair on commit.
+    let mut ime = state("");
+    replace_and_mark_text(&mut ime, None, "(", None);
+    assert!(ime.ime().is_marked());
+    assert_eq!(ime.text(), "(");
+    replace_text_input(&mut ime, None, "(");
+    assert!(!ime.ime().is_marked());
+    assert_eq!(ime.text(), "(");
+
+    // Smart keys are inert while a composition is marked.
+    let mut composing = state("-");
+    composing.set_selection(Selection::collapsed(1));
+    replace_and_mark_text(&mut composing, None, "x", None);
+    assert!(composing.ime().is_marked());
+    assert!(!composing.indent_line());
+    assert!(!composing.outdent_line());
+    composing.insert_newline();
+    // Pre-edit committed as text, no list continuation marker added.
+    assert_eq!(composing.text(), "-x\n");
+    assert!(!composing.ime().is_marked());
+}
+
+#[test]
+fn context_menu_entries_style_and_lifecycle_follow_theme_tokens() {
+    let actions: Vec<ContextMenuAction> = context_menu_entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            MenuEntry::Item { action, .. } => Some(*action),
+            MenuEntry::Separator => None,
+        })
+        .collect();
+    for required in [
+        ContextMenuAction::Bold,
+        ContextMenuAction::Italic,
+        ContextMenuAction::Link,
+        ContextMenuAction::Heading(1),
+        ContextMenuAction::Heading(2),
+        ContextMenuAction::Heading(3),
+        ContextMenuAction::Paragraph,
+        ContextMenuAction::Cut,
+        ContextMenuAction::Copy,
+        ContextMenuAction::Paste,
+        ContextMenuAction::ToggleSourceMode,
+        ContextMenuAction::ToggleFocusMode,
+        ContextMenuAction::ToggleTypewriterMode,
+    ] {
+        assert!(actions.contains(&required), "missing {required:?}");
+    }
+    assert_eq!(actions.len(), 13);
+    assert_eq!(
+        context_menu_entries()
+            .iter()
+            .filter(|entry| matches!(entry, MenuEntry::Separator))
+            .count(),
+        2
+    );
+    assert_eq!(CONTEXT_MENU_MIN_WIDTH, 220.0);
+
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let theme = ThemeTokens::for_mode(mode);
+        let style = context_menu_style(&theme);
+        assert_eq!(style.background, theme.bg_elevated);
+        assert_eq!(style.border, theme.border);
+        assert_eq!(style.border_width, theme.border_width);
+        assert_eq!(style.border_width, 1.0);
+        assert_eq!(style.radius, theme.radius_panel);
+        assert_eq!(style.radius, 8.0);
+        assert_eq!(style.text_primary, theme.text_primary);
+        assert_eq!(style.text_secondary, theme.text_tertiary);
+        assert_eq!(style.accent, theme.accent);
+        assert_eq!(style.hover_bg, theme.bg_hover);
+        assert_eq!(style.active_bg, theme.bg_active);
+        assert_eq!(style.separator, theme.border_subtle);
+        assert_eq!(style.padding, theme.spacing.xs);
+        assert_eq!(style.item_padding_x, theme.spacing.sm);
+        assert_eq!(style.font_size, theme.typography.font_size_ui);
+        assert_eq!(style.font_weight, theme.typography.font_weight_regular);
+    }
+
+    assert_eq!(
+        context_menu_checked(
+            ContextMenuAction::ToggleSourceMode,
+            ViewMode::Source,
+            false,
+            false
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        context_menu_checked(
+            ContextMenuAction::ToggleFocusMode,
+            ViewMode::Live,
+            true,
+            false
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        context_menu_checked(
+            ContextMenuAction::ToggleTypewriterMode,
+            ViewMode::Live,
+            false,
+            true
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        context_menu_checked(ContextMenuAction::Bold, ViewMode::Live, true, true),
+        None
+    );
+    assert_eq!(
+        context_menu_shortcut(ContextMenuAction::ToggleFocusMode, true).as_deref(),
+        Some("F8")
+    );
+    assert_eq!(
+        context_menu_shortcut(ContextMenuAction::ToggleTypewriterMode, false).as_deref(),
+        Some("F9")
+    );
+    assert_eq!(
+        context_menu_shortcut(ContextMenuAction::Bold, true).as_deref(),
+        Some("⌘B")
+    );
+    assert_eq!(
+        context_menu_shortcut(ContextMenuAction::Bold, false).as_deref(),
+        Some("Ctrl+B")
+    );
+
+    let mut controller = ContextMenuController::default();
+    assert!(!controller.is_open());
+    assert_eq!(controller.state(), None);
+    assert!(!controller.close());
+    let position = point(px(12.0), px(34.0));
+    controller.open_at(position);
+    assert!(controller.is_open());
+    assert_eq!(controller.state().unwrap().position(), position);
+    assert_eq!(ContextMenuState::new(position).position(), position);
+    // Close reports focus restoration needed exactly once.
+    assert!(controller.close());
+    assert!(!controller.is_open());
+    assert!(!controller.close());
+}
+
+#[test]
+fn typewriter_center_request_stays_pending_until_row_is_laid_out() {
+    let doc = "one\n\ntwo\n\nthree";
+    let mut s = state(doc);
+    let second = doc.find("two").unwrap();
+    s.set_selection(Selection::collapsed(second));
+
+    // Selecting while typewriter mode is off never arms a request.
+    assert!(!s.typewriter_center_pending());
+    assert!(!s.resolve_typewriter_center(true));
+
+    // Turning typewriter mode on arms a request that stays pending until the
+    // target row has been laid out (prepaint), then resolves exactly once.
+    s.set_typewriter_mode(true);
+    assert!(s.typewriter_center_pending());
+    assert!(!s.resolve_typewriter_center(false));
+    assert!(s.typewriter_center_pending());
+    assert!(s.resolve_typewriter_center(true));
+    assert!(!s.typewriter_center_pending());
+    assert!(!s.resolve_typewriter_center(true));
+
+    // Enter that adds a new block re-arms the request; the new row is not in
+    // the layout cache yet, so it waits until prepaint reports the row ready.
+    s.set_selection(Selection::collapsed(s.text().len()));
+    assert!(s.resolve_typewriter_center(true));
+    s.insert_newline();
+    assert!(s.typewriter_center_pending());
+    assert!(!s.resolve_typewriter_center(false));
+    assert!(s.resolve_typewriter_center(true));
+
+    // scroll_to_byte(_, true) moves the caret and requests recentring;
+    // scroll_to_byte(_, false) only scrolls and leaves the request untouched.
+    let target = s.text().find("one").unwrap();
+    s.scroll_to_byte(target, true);
+    assert!(s.typewriter_center_pending());
+    assert!(s.resolve_typewriter_center(true));
+    s.scroll_to_byte(target, false);
+    assert!(!s.typewriter_center_pending());
+
+    // Mode switches re-arm; disabling typewriter mode cancels the request.
+    s.set_selection(Selection::collapsed(s.text().len()));
+    assert!(s.resolve_typewriter_center(true));
+    s.toggle_source_mode();
+    assert!(s.typewriter_center_pending());
+    assert!(s.resolve_typewriter_center(true));
+    s.set_typewriter_mode(false);
+    assert!(!s.typewriter_center_pending());
+    assert!(!s.resolve_typewriter_center(true));
+    assert!(s.toggle_typewriter_mode());
+    assert!(s.typewriter_center_pending());
+    assert!(!s.toggle_typewriter_mode());
+    assert!(!s.typewriter_center_pending());
+}
+
+#[test]
+fn live_viewport_offset_clamps_end_of_list_to_last_block() {
+    let doc = "first\n\nsecond\n\nthird\n";
+    let mut s = state(doc);
+    let last_start = s.ast().blocks.last().unwrap().range.start;
+    {
+        let blocks = &s.ast().blocks;
+        assert!(blocks.len() >= 3);
+        assert_eq!(live_viewport_offset(blocks, 0), blocks[0].range.start);
+        assert_eq!(live_viewport_offset(blocks, blocks.len() - 1), last_start);
+        // GPUI reports item_ix == blocks.len() when scrolled to the very
+        // bottom; the reported offset must clamp to the last block instead of
+        // byte 0.
+        assert_eq!(live_viewport_offset(blocks, blocks.len()), last_start);
+        assert_ne!(live_viewport_offset(blocks, blocks.len()), 0);
+        assert_eq!(live_viewport_offset(blocks, blocks.len() + 7), last_start);
+    }
+    // Empty document has no block to report.
+    assert_eq!(live_viewport_offset(&[], 0), 0);
+
+    // The pure state path stays consistent with the clamped offset.
+    let _ = s.poll_viewport_event();
+    let count = s.ast().blocks.len();
+    let offset = live_viewport_offset(&s.ast().blocks, count);
+    s.set_viewport_byte_from_scroll(offset);
+    assert_eq!(s.poll_viewport_event(), Some(last_start));
+}
+
+#[test]
+fn closer_skip_advances_caret_without_dirtying_version_or_undo() {
+    let mut s = state("");
+    replace_text_input(&mut s, None, "(");
+    assert_eq!(s.text(), "()");
+    assert_eq!(s.selection(), Selection::collapsed(1));
+    assert_eq!(s.buffer().version(), 1);
+    assert_eq!(s.buffer().undo_len(), 1);
+
+    // Typing the closing symbol over the existing one only advances the caret:
+    // no version bump (file stays clean) and no empty undo transaction.
+    replace_text_input(&mut s, None, ")");
+    assert_eq!(s.text(), "()");
+    assert_eq!(s.selection(), Selection::collapsed(2));
+    assert_eq!(s.buffer().version(), 1);
+    assert_eq!(s.buffer().undo_len(), 1);
+
+    // A real edit afterwards still bumps version and undo as usual.
+    replace_text_input(&mut s, None, "x");
+    assert_eq!(s.text(), "()x");
+    assert_eq!(s.buffer().version(), 2);
+    assert_eq!(s.buffer().undo_len(), 2);
+}
+
+#[test]
+fn paste_never_triggers_auto_pair_completion() {
+    // Pasting an opening symbol inserts it verbatim (no paired close).
+    let mut s = state("");
+    paste_text(&mut s, "(");
+    assert_eq!(s.text(), "(");
+    assert_eq!(s.selection(), Selection::collapsed(1));
+    paste_text(&mut s, "\"");
+    assert_eq!(s.text(), "(\"");
+    assert_eq!(s.selection(), Selection::collapsed(2));
+
+    // Pasting over a selection replaces it verbatim without wrapping.
+    let mut t = state("word");
+    t.set_selection(Selection { anchor: 0, head: 4 });
+    paste_text(&mut t, "*");
+    assert_eq!(t.text(), "*");
+    assert_eq!(t.selection(), Selection::collapsed(1));
+    assert_eq!(t.buffer().undo_len(), 1);
+
+    // Typing still goes through auto-pair.
+    let mut typed = state("");
+    replace_text_input(&mut typed, None, "(");
+    assert_eq!(typed.text(), "()");
+    assert_eq!(typed.selection(), Selection::collapsed(1));
+}
+
+#[test]
+fn active_search_highlight_paints_once_with_emphasis_color() {
+    let theme = theme();
+    let matches = vec![0..4, 10..14, 20..24];
+    let runs = search_highlight_runs(&matches, Some(10..14), &theme);
+    assert_eq!(runs.len(), 3, "active hit must not add a duplicate run");
+    assert_eq!(
+        runs.iter().filter(|(range, _)| *range == (10..14)).count(),
+        1
+    );
+    for (range, color) in &runs {
+        if *range == (10..14) {
+            assert_eq!(*color, theme.search_match_active_bg);
+            assert_ne!(*color, theme.search_match_bg);
+        } else {
+            assert_eq!(*color, theme.search_match_bg);
+        }
+    }
+
+    // Without an active hit every match is a regular run.
+    let all_regular = search_highlight_runs(&matches, None, &theme);
+    assert_eq!(all_regular.len(), 3);
+    assert!(
+        all_regular
+            .iter()
+            .all(|(_, color)| *color == theme.search_match_bg)
+    );
+
+    // A regular hit overlapping the active range is suppressed as well, so
+    // semi-transparent tokens are never alpha-blended twice.
+    let overlapping = search_highlight_runs(&matches, Some(2..12), &theme);
+    assert_eq!(overlapping.len(), 2);
+    assert_eq!(
+        overlapping
+            .iter()
+            .filter(|(range, _)| *range == (2..12))
+            .count(),
+        1
+    );
+    assert!(overlapping.contains(&(20..24, theme.search_match_bg)));
+    assert!(overlapping.contains(&(2..12, theme.search_match_active_bg)));
+}

@@ -12,27 +12,34 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
-    EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId, LayoutId,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, Subscription, Window, div, list, point, px, size,
+    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Edges, Element, ElementId,
+    ElementInputHandler, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId,
+    InspectorElementId, KeyDownEvent, LayoutId, ListAlignment, ListOffset, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Subscription, Window,
+    anchored, deferred, div, list, point, px, size,
 };
 use typort_core::{
-    BlockKind, ByteOffset, DocumentAst, EditOp, InlineKind, InlineSpan, ProjectedBlock, Selection,
-    TextBuffer, parse_document, project_document,
+    BlockKind, BlockNode, ByteOffset, DocumentAst, EditOp, InlineKind, InlineSpan, ProjectedBlock,
+    SearchMatch, Selection, SmartEdit, TextBuffer, auto_pair_char, parse_document,
+    project_document, smart_backspace, smart_enter, smart_tab,
 };
 use typort_theme::{ThemeMode, ThemeTokens};
 
 use crate::actions::{
-    Backspace, Delete, EDITOR_CONTEXT, End, Enter, Home, InsertLink, MoveDown, MoveLeft, MoveRight,
-    MoveUp, Redo, SelectAll, SelectDown, SelectEnd, SelectHome, SelectLeft, SelectRight, SelectUp,
-    SetHeading, SetParagraph, ToggleBold, ToggleItalic, ToggleSourceMode, Undo,
+    Backspace, Delete, EDITOR_CONTEXT, End, Enter, Home, IndentLine, InsertLink, MoveDown,
+    MoveLeft, MoveRight, MoveUp, OutdentLine, Redo, SelectAll, SelectDown, SelectEnd, SelectHome,
+    SelectLeft, SelectRight, SelectUp, SetHeading, SetParagraph, ToggleBold, ToggleFocusMode,
+    ToggleItalic, ToggleSourceMode, ToggleTypewriterMode, Undo,
 };
 use crate::block_render::{
-    LayoutCache, RowDecorations, RowElement, RowGeometry, RowKind, RowVisual, to_hsla, to_rgba,
+    LayoutCache, RowDecorations, RowElement, RowGeometry, RowKind, RowVisual, apply_focus_dim,
+    to_hsla, to_rgba,
+};
+use crate::context_menu::{
+    ContextMenuAction, ContextMenuChecked, ContextMenuController, render_context_menu,
 };
 use crate::input::{ImeComposition, ImeState};
-use crate::source_render::build_source_row_visual;
+use crate::source_render::{build_source_row_visual, search_highlights_for_source_line};
 
 /// Rendering mode of the editor canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +59,9 @@ pub enum EditorEvent {
     Changed,
     /// The canvas switched between Live Preview and Source mode.
     ModeChanged(ViewMode),
+    /// Throttled report of the active block / top visible block byte offset
+    /// while scrolling or moving the caret, for outline linkage (M2-3).
+    ViewportByteChanged(ByteOffset),
 }
 
 /// Scroll position retained across mode switches, keyed by document byte
@@ -97,6 +107,33 @@ impl InlineWrap {
     }
 }
 
+/// Target pixel scroll offset that puts the block spanning
+/// `block_top..block_top + block_height` (document space) on the viewport's
+/// vertical centre line, clamped to `0..=(content_height - viewport_height)`.
+pub fn typewriter_scroll_target(
+    block_top: f32,
+    block_height: f32,
+    viewport_height: f32,
+    content_height: f32,
+) -> f32 {
+    let raw = block_top + block_height / 2.0 - viewport_height / 2.0;
+    let max_scroll = (content_height - viewport_height).max(0.0);
+    raw.clamp(0.0, max_scroll)
+}
+
+/// Byte offset reported for a virtualized Live list whose top item is
+/// `item_ix`.
+///
+/// GPUI's `ListState::logical_scroll_top()` can report `item_ix ==
+/// blocks.len()` when scrolled to the very bottom; clamp such out-of-range
+/// indices to the last block instead of falling back to byte 0.
+pub fn live_viewport_offset(blocks: &[BlockNode], item_ix: usize) -> ByteOffset {
+    blocks
+        .get(item_ix)
+        .or_else(|| blocks.last())
+        .map_or(0, |block| block.range.start)
+}
+
 /// Pure editing state: one Rope truth source plus its derived AST/projection.
 pub struct EditorState {
     buffer: TextBuffer,
@@ -108,6 +145,14 @@ pub struct EditorState {
     pub(crate) ime: ImeState,
     pub(crate) ime_composition: Option<ImeComposition>,
     scroll_anchor: ScrollAnchor,
+    focus_mode: bool,
+    typewriter_mode: bool,
+    search_matches: Vec<SearchMatch>,
+    active_search: Option<usize>,
+    pending_scroll: Option<ByteOffset>,
+    viewport_byte: ByteOffset,
+    last_reported_viewport_byte: Option<ByteOffset>,
+    pending_typewriter_center: bool,
 }
 
 impl EditorState {
@@ -126,6 +171,14 @@ impl EditorState {
             ime: ImeState::default(),
             ime_composition: None,
             scroll_anchor: ScrollAnchor::default(),
+            focus_mode: false,
+            typewriter_mode: false,
+            search_matches: Vec::new(),
+            active_search: None,
+            pending_scroll: None,
+            viewport_byte: 0,
+            last_reported_viewport_byte: None,
+            pending_typewriter_center: false,
         };
         state.refresh();
         state
@@ -171,8 +224,213 @@ impl EditorState {
         self.scroll_anchor = anchor;
     }
 
+    // ---- Immersion modes -------------------------------------------------
+
+    /// Whether focus mode (F8) is enabled: non-caret blocks dim.
+    pub fn focus_mode(&self) -> bool {
+        self.focus_mode
+    }
+
+    pub fn set_focus_mode(&mut self, enabled: bool) {
+        self.focus_mode = enabled;
+    }
+
+    /// Toggle focus mode and return its new state.
+    pub fn toggle_focus_mode(&mut self) -> bool {
+        self.focus_mode = !self.focus_mode;
+        self.focus_mode
+    }
+
+    /// Whether typewriter mode (F9) is enabled: the caret block centres.
+    pub fn typewriter_mode(&self) -> bool {
+        self.typewriter_mode
+    }
+
+    pub fn set_typewriter_mode(&mut self, enabled: bool) {
+        self.typewriter_mode = enabled;
+        self.pending_typewriter_center = enabled;
+    }
+
+    /// Toggle typewriter mode and return its new state.
+    pub fn toggle_typewriter_mode(&mut self) -> bool {
+        let enabled = !self.typewriter_mode;
+        self.set_typewriter_mode(enabled);
+        enabled
+    }
+
+    /// Whether a typewriter-centre request is still waiting for the target
+    /// row to be laid out (prepainted) before scrolling it to the centre line.
+    pub fn typewriter_center_pending(&self) -> bool {
+        self.pending_typewriter_center
+    }
+
+    /// Arm a typewriter-centre pass; a no-op while typewriter mode is off.
+    pub fn request_typewriter_center(&mut self) {
+        self.pending_typewriter_center = self.typewriter_mode;
+    }
+
+    /// Drop any outstanding typewriter-centre request.
+    pub fn cancel_typewriter_center(&mut self) {
+        self.pending_typewriter_center = false;
+    }
+
+    /// Resolve the pending typewriter-centre request once the target row has
+    /// been laid out (`row_ready`). Returns `true` exactly once per request.
+    pub fn resolve_typewriter_center(&mut self, row_ready: bool) -> bool {
+        if !self.pending_typewriter_center {
+            return false;
+        }
+        if !self.typewriter_mode {
+            self.pending_typewriter_center = false;
+            return false;
+        }
+        if !row_ready {
+            return false;
+        }
+        self.pending_typewriter_center = false;
+        true
+    }
+
+    /// Index of the block holding the caret, used by focus mode.
+    pub fn active_block_index(&self) -> Option<usize> {
+        if self.ast.blocks.is_empty() {
+            None
+        } else {
+            Some(self.block_index_for_byte(self.buffer.selection().head))
+        }
+    }
+
+    /// Opacity applied to `block_index` in the current focus-mode state.
+    pub fn block_opacity(&self, block_index: usize, theme: &ThemeTokens) -> f32 {
+        if self.focus_mode && self.active_block_index() != Some(block_index) {
+            theme.focus_dim_opacity
+        } else {
+            1.0
+        }
+    }
+
+    // ---- Search highlights -----------------------------------------------
+
+    /// Current in-document search matches rendered as background highlights.
+    pub fn search_matches(&self) -> &[SearchMatch] {
+        &self.search_matches
+    }
+
+    /// Index of the emphasised active match, clamped at insertion time.
+    pub fn active_search_index(&self) -> Option<usize> {
+        self.active_search
+    }
+
+    /// Replace search highlight state; out-of-range active indices are dropped.
+    pub fn set_search_highlights(
+        &mut self,
+        matches: Vec<SearchMatch>,
+        active_index: Option<usize>,
+    ) {
+        self.active_search = active_index.filter(|index| *index < matches.len());
+        self.search_matches = matches;
+    }
+
+    // ---- Navigation / viewport reporting ---------------------------------
+
+    /// Byte anchor of `offset` in the active view mode: the containing block's
+    /// start in Live Preview and the containing line's start in Source mode.
+    pub fn viewport_anchor_for_offset(&self, offset: ByteOffset) -> ByteOffset {
+        let clamped = self.snap_offset(offset);
+        match self.mode {
+            ViewMode::Live => {
+                if self.ast.blocks.is_empty() {
+                    0
+                } else {
+                    let index = self.block_index_for_byte(clamped);
+                    self.ast
+                        .blocks
+                        .get(index)
+                        .map_or(0, |block| block.range.start)
+                }
+            }
+            ViewMode::Source => {
+                let line = self.buffer.byte_to_line(clamped);
+                self.buffer.line_range(line).start
+            }
+        }
+    }
+
+    /// Item index (Live block / Source line) that should be scrolled into view
+    /// for `offset` in the current view mode.
+    pub fn scroll_target_item(&self, offset: ByteOffset) -> usize {
+        let clamped = self.snap_offset(offset);
+        match self.mode {
+            ViewMode::Live => self.block_index_for_byte(clamped),
+            ViewMode::Source => self.buffer.byte_to_line(clamped),
+        }
+    }
+
+    /// Shared outline/workspace-search navigation entry point.
+    ///
+    /// `select == true` moves the caret to `offset`; `select == false` only
+    /// requests the scroll. Either way the request is recorded in
+    /// `pending_scroll` for [`EditorView`] to apply to the active list
+    /// (Live block or Source line), and the viewport anchor updates in both
+    /// modes.
+    pub fn scroll_to_byte(&mut self, offset: ByteOffset, select: bool) {
+        let snapped = self.snap_offset(offset);
+        if select {
+            self.set_selection(Selection::collapsed(snapped));
+        }
+        self.pending_scroll = Some(snapped);
+        self.viewport_byte = self.viewport_anchor_for_offset(snapped);
+    }
+
+    /// Offset requested by the last [`Self::scroll_to_byte`], if not yet
+    /// applied by the view.
+    pub fn pending_scroll(&self) -> Option<ByteOffset> {
+        self.pending_scroll
+    }
+
+    /// Consume the pending scroll request.
+    pub fn take_pending_scroll(&mut self) -> Option<ByteOffset> {
+        self.pending_scroll.take()
+    }
+
+    /// Current viewport / active block byte offset.
+    pub fn viewport_byte(&self) -> ByteOffset {
+        self.viewport_byte
+    }
+
+    /// Record a viewport offset caused by user scrolling.
+    pub fn set_viewport_byte_from_scroll(&mut self, offset: ByteOffset) {
+        self.viewport_byte = self.viewport_anchor_for_offset(offset);
+    }
+
+    /// Return the viewport offset when it changed since the last report.
+    /// Repeated caret moves inside one block/line yield `None` (throttled).
+    pub fn poll_viewport_event(&mut self) -> Option<ByteOffset> {
+        if self.last_reported_viewport_byte == Some(self.viewport_byte) {
+            None
+        } else {
+            self.last_reported_viewport_byte = Some(self.viewport_byte);
+            Some(self.viewport_byte)
+        }
+    }
+
+    fn snap_offset(&self, offset: ByteOffset) -> ByteOffset {
+        let mut clamped = offset.min(self.text.len());
+        while clamped > 0 && !self.text.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        clamped
+    }
+
+    fn sync_viewport_byte_from_caret(&mut self) {
+        let head = self.buffer.selection().head;
+        self.viewport_byte = self.viewport_anchor_for_offset(head);
+    }
+
     pub fn set_mode(&mut self, mode: ViewMode) {
         self.mode = mode;
+        self.sync_viewport_byte_from_caret();
+        self.request_typewriter_center();
     }
 
     pub fn toggle_source_mode(&mut self) -> ViewMode {
@@ -180,6 +438,8 @@ impl EditorState {
             ViewMode::Live => ViewMode::Source,
             ViewMode::Source => ViewMode::Live,
         };
+        self.sync_viewport_byte_from_caret();
+        self.request_typewriter_center();
         self.mode
     }
 
@@ -194,6 +454,8 @@ impl EditorState {
         self.settle_ime();
         self.buffer.set_selection(selection);
         self.reproject();
+        self.sync_viewport_byte_from_caret();
+        self.request_typewriter_center();
     }
 
     /// End an active IME composition, keeping its pre-edit text in the buffer
@@ -274,6 +536,8 @@ impl EditorState {
         self.text = text;
         self.ast = ast;
         self.projected = projected;
+        self.sync_viewport_byte_from_caret();
+        self.request_typewriter_center();
     }
 
     /// Replace `range` in the buffer and restore `selection_after`.
@@ -306,6 +570,23 @@ impl EditorState {
 
     // ---- Editing ---------------------------------------------------------
 
+    /// Apply a pure `smart_edit` proposal as one undoable edit.
+    ///
+    /// Closer-skip proposals (`auto_pair_char` stepping over an existing
+    /// closing symbol) carry an empty insert at the caret; they only move the
+    /// selection and must not bump `buffer.version()` or push an empty undo
+    /// transaction.
+    pub(crate) fn apply_smart_edit(&mut self, edit: SmartEdit) {
+        self.settle_ime();
+        if edit.op.range.is_empty() && edit.op.inserted.is_empty() {
+            self.set_selection(edit.selection);
+            return;
+        }
+        let _ = self.buffer.apply_edit(edit.op);
+        self.buffer.set_selection(edit.selection);
+        self.refresh();
+    }
+
     pub fn insert_text(&mut self, text: &str) {
         self.settle_ime();
         let range = self.selection().range();
@@ -313,11 +594,29 @@ impl EditorState {
         self.replace_with_selection(range, text, Selection::collapsed(caret));
     }
 
+    /// Enter: continue list/quote markers or exit an empty item via
+    /// `smart_edit`; IME pre-edit keeps the plain newline path (no mistrigger).
     pub fn insert_newline(&mut self) {
+        if !self.ime.is_marked() {
+            let selection = self.selection();
+            if let Some(edit) = smart_enter(&self.text, selection) {
+                self.apply_smart_edit(edit);
+                return;
+            }
+        }
         self.insert_text("\n");
     }
 
     pub fn backspace(&mut self) {
+        if !self.ime.is_marked() {
+            let selection = self.selection();
+            if selection.is_collapsed()
+                && let Some(edit) = smart_backspace(&self.text, selection)
+            {
+                self.apply_smart_edit(edit);
+                return;
+            }
+        }
         self.settle_ime();
         let selection = self.selection();
         if !selection.is_collapsed() {
@@ -332,6 +631,44 @@ impl EditorState {
         }
         let prev = prev_boundary(&self.text, head);
         self.replace_with_selection(prev..head, "", Selection::collapsed(prev));
+    }
+
+    /// Tab: indent selected/current list item(s) by two spaces.
+    /// Returns whether the document changed.
+    pub fn indent_line(&mut self) -> bool {
+        self.smart_tab_action(false)
+    }
+
+    /// Shift+Tab: outdent selected/current list item(s) by two spaces.
+    /// Returns whether the document changed.
+    pub fn outdent_line(&mut self) -> bool {
+        self.smart_tab_action(true)
+    }
+
+    fn smart_tab_action(&mut self, outdent: bool) -> bool {
+        if self.ime.is_marked() {
+            return false;
+        }
+        let selection = self.selection();
+        let Some(edit) = smart_tab(&self.text, selection, outdent) else {
+            return false;
+        };
+        self.apply_smart_edit(edit);
+        true
+    }
+
+    /// Type a character through the smart-input path: auto-pair opening
+    /// symbols only when no IME composition is marked.
+    pub(crate) fn insert_typed_char_or_pair(&mut self, ch: char) -> bool {
+        if self.ime.is_marked() {
+            return false;
+        }
+        let selection = self.selection();
+        let Some(edit) = auto_pair_char(&self.text, selection, ch) else {
+            return false;
+        };
+        self.apply_smart_edit(edit);
+        true
     }
 
     pub fn delete_forward(&mut self) {
@@ -766,6 +1103,7 @@ pub struct EditorView {
     pub(crate) layout_cache: Rc<LayoutCache>,
     caret_visible: bool,
     selecting: bool,
+    context_menu: ContextMenuController,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -792,6 +1130,36 @@ impl EditorView {
             this.state.set_focused(false);
             this.after_edit(cx);
         });
+        let live_list_for_scroll = live_list.clone();
+        let weak_live = cx.entity().downgrade();
+        live_list.set_scroll_handler(move |_event, _window, cx| {
+            let _ = weak_live.update(cx, |this, cx| {
+                if this.state.mode() != ViewMode::Live {
+                    return;
+                }
+                let top = live_list_for_scroll.logical_scroll_top();
+                let offset = live_viewport_offset(&this.state.ast().blocks, top.item_ix);
+                this.state.set_viewport_byte_from_scroll(offset);
+                if let Some(offset) = this.state.poll_viewport_event() {
+                    cx.emit(EditorEvent::ViewportByteChanged(offset));
+                }
+            });
+        });
+        let source_list_for_scroll = source_list.clone();
+        let weak_source = cx.entity().downgrade();
+        source_list.set_scroll_handler(move |_event, _window, cx| {
+            let _ = weak_source.update(cx, |this, cx| {
+                if this.state.mode() != ViewMode::Source {
+                    return;
+                }
+                let top = source_list_for_scroll.logical_scroll_top();
+                let offset = this.state.buffer().line_range(top.item_ix).start;
+                this.state.set_viewport_byte_from_scroll(offset);
+                if let Some(offset) = this.state.poll_viewport_event() {
+                    cx.emit(EditorEvent::ViewportByteChanged(offset));
+                }
+            });
+        });
         Self {
             state,
             theme: ThemeTokens::for_mode(ThemeMode::Light),
@@ -803,6 +1171,7 @@ impl EditorView {
             layout_cache: Rc::new(LayoutCache::new()),
             caret_visible: true,
             selecting: false,
+            context_menu: ContextMenuController::default(),
             _subscriptions: vec![focus_sub, blur_sub],
         }
     }
@@ -831,8 +1200,192 @@ impl EditorView {
         cx.notify();
     }
 
+    // ---- Immersion modes / navigation / search (public contract) ----------
+
+    pub fn focus_mode(&self) -> bool {
+        self.state.focus_mode()
+    }
+
+    pub fn set_focus_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.state.set_focus_mode(enabled);
+        self.layout_cache.clear();
+        cx.notify();
+    }
+
+    pub fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.state.toggle_focus_mode();
+        self.set_focus_mode(enabled, cx);
+    }
+
+    pub fn typewriter_mode(&self) -> bool {
+        self.state.typewriter_mode()
+    }
+
+    pub fn set_typewriter_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        // Arms/clears the deferred centre request; the scroll itself happens
+        // in `resolve_typewriter_center` once the caret row is laid out.
+        self.state.set_typewriter_mode(enabled);
+        cx.notify();
+    }
+
+    pub fn toggle_typewriter_mode(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.state.toggle_typewriter_mode();
+        self.set_typewriter_mode(enabled, cx);
+    }
+
+    /// Scroll the active view (Live block or Source line) to `offset`.
+    /// `select == true` also moves the caret to `offset`. Shared by outline
+    /// jumps and workspace-search results.
+    pub fn scroll_to_byte(&mut self, offset: ByteOffset, select: bool, cx: &mut Context<Self>) {
+        self.state.scroll_to_byte(offset, select);
+        self.apply_pending_scroll();
+        if let Some(offset) = self.state.poll_viewport_event() {
+            cx.emit(EditorEvent::ViewportByteChanged(offset));
+        }
+        if select {
+            cx.emit(EditorEvent::Changed);
+        }
+        cx.notify();
+    }
+
+    /// Install search highlight ranges (regular + active match emphasis).
+    pub fn set_search_highlights(
+        &mut self,
+        matches: Vec<SearchMatch>,
+        active_index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.set_search_highlights(matches, active_index);
+        self.layout_cache.clear();
+        cx.notify();
+    }
+
+    fn apply_pending_scroll(&mut self) {
+        let Some(offset) = self.state.take_pending_scroll() else {
+            return;
+        };
+        let mut scrolled = false;
+        match self.state.mode() {
+            ViewMode::Live => {
+                if self.live_count > 0 {
+                    let item_ix = self
+                        .state
+                        .scroll_target_item(offset)
+                        .min(self.live_count - 1);
+                    self.live_list.scroll_to(ListOffset {
+                        item_ix,
+                        offset_in_item: px(0.0),
+                    });
+                    scrolled = true;
+                }
+            }
+            ViewMode::Source => {
+                if self.source_count > 0 {
+                    let item_ix = self
+                        .state
+                        .scroll_target_item(offset)
+                        .min(self.source_count - 1);
+                    self.source_list.scroll_to(ListOffset {
+                        item_ix,
+                        offset_in_item: px(0.0),
+                    });
+                    scrolled = true;
+                }
+            }
+        }
+        if scrolled {
+            // Row geometry recorded for the previous scroll offset is stale
+            // until the list lays out again; drop it so nothing (hit-testing,
+            // typewriter centring) measures against old coordinates.
+            self.layout_cache.clear();
+        }
+    }
+
+    /// Resolve a pending typewriter-centre request.
+    ///
+    /// Runs from [`EditorInputElement::prepaint`] after the visible rows have
+    /// been laid out and recorded in `layout_cache`, so newly inserted
+    /// blocks/lines (Enter, cross-screen jumps, mode switches) are measured
+    /// with fresh geometry. If the caret row is not on screen yet, the list is
+    /// scrolled to it and the request stays pending for the next frame.
+    pub(crate) fn resolve_typewriter_center(&mut self, cx: &mut Context<Self>) {
+        if !self.state.typewriter_center_pending() {
+            return;
+        }
+        let (kind, list, item_ix, item_count) = match self.state.mode() {
+            ViewMode::Live => {
+                let Some(block_index) = self.state.active_block_index() else {
+                    self.state.cancel_typewriter_center();
+                    return;
+                };
+                (
+                    RowKind::LiveBlock(block_index),
+                    self.live_list.clone(),
+                    block_index,
+                    self.live_count,
+                )
+            }
+            ViewMode::Source => {
+                let line = self
+                    .state
+                    .buffer()
+                    .byte_to_line(self.state.selection().head);
+                (
+                    RowKind::SourceLine(line),
+                    self.source_list.clone(),
+                    line,
+                    self.source_count,
+                )
+            }
+        };
+        if item_count == 0 {
+            self.state.cancel_typewriter_center();
+            return;
+        }
+        let viewport = list.viewport_bounds();
+        if viewport.size.height <= px(0.0) {
+            // Not laid out yet: keep the request pending for a later frame.
+            return;
+        }
+        let row_bounds = self
+            .layout_cache
+            .with_rows(|rows| rows.get(&kind).map(|row| row.bounds));
+        let Some(row_bounds) = row_bounds else {
+            // The caret row has not been laid out this frame (new block/line,
+            // cross-screen jump, or mode switch). Bring it into view so the
+            // next prepaint records fresh geometry, and stay pending.
+            list.scroll_to(ListOffset {
+                item_ix: item_ix.min(item_count - 1),
+                offset_in_item: px(0.0),
+            });
+            cx.notify();
+            return;
+        };
+        if !self.state.resolve_typewriter_center(true) {
+            return;
+        }
+        let current_scroll = -list.scroll_px_offset_for_scrollbar().y;
+        let block_top_in_doc = row_bounds.top() - viewport.top() + current_scroll;
+        let max_scroll = list.max_offset_for_scrollbar().y;
+        let content_height = max_scroll + viewport.size.height;
+        let target = typewriter_scroll_target(
+            block_top_in_doc.as_f32(),
+            row_bounds.size.height.as_f32(),
+            viewport.size.height.as_f32(),
+            content_height.as_f32(),
+        );
+        let delta = target - current_scroll.as_f32();
+        if delta.abs() > 0.5 {
+            list.scroll_by(px(delta));
+            cx.notify();
+        }
+    }
+
     pub(crate) fn after_edit(&mut self, cx: &mut Context<Self>) {
         self.sync_lists();
+        if let Some(offset) = self.state.poll_viewport_event() {
+            cx.emit(EditorEvent::ViewportByteChanged(offset));
+        }
         cx.emit(EditorEvent::Changed);
         cx.notify();
     }
@@ -871,11 +1424,10 @@ impl EditorView {
             RowKind::LiveBlock(index) => {
                 let projected = self.state.projected().get(index)?;
                 let block = self.state.ast().blocks.get(index)?;
-                Some(crate::block_render::build_block_row_visual(
-                    projected,
-                    block,
-                    &self.theme,
-                ))
+                let mut visual =
+                    crate::block_render::build_block_row_visual(projected, block, &self.theme);
+                apply_focus_dim(&mut visual, self.state.block_opacity(index, &self.theme));
+                Some(visual)
             }
             RowKind::SourceLine(line) => {
                 if line >= self.state.buffer().len_lines() {
@@ -939,10 +1491,17 @@ impl EditorView {
                         .max(start);
                     Some(start..end)
                 });
+                let search = crate::block_render::search_highlights_for_block(
+                    projected,
+                    self.state.search_matches(),
+                    self.state.active_search_index(),
+                );
                 RowDecorations {
                     selection: display_selection,
                     caret,
                     marked,
+                    search_matches: search.matches,
+                    search_active: search.active,
                 }
             }
             RowKind::SourceLine(line) => {
@@ -975,10 +1534,17 @@ impl EditorView {
                     let end = marked.end.saturating_sub(lr.start).min(line_len);
                     Some(start..end.max(start))
                 });
+                let search = search_highlights_for_source_line(
+                    &lr,
+                    self.state.search_matches(),
+                    self.state.active_search_index(),
+                );
                 RowDecorations {
                     selection: display_selection,
                     caret,
                     marked,
+                    search_matches: search.matches,
+                    search_active: search.active,
                 }
             }
         }
@@ -1139,12 +1705,7 @@ impl EditorView {
         let (byte_offset, offset_in_item) = match from {
             ViewMode::Live => {
                 let top = self.live_list.logical_scroll_top();
-                let byte = self
-                    .state
-                    .ast()
-                    .blocks
-                    .get(top.item_ix)
-                    .map_or(0, |block| block.range.start);
+                let byte = live_viewport_offset(&self.state.ast().blocks, top.item_ix);
                 (byte, top.offset_in_item)
             }
             ViewMode::Source => {
@@ -1186,7 +1747,137 @@ impl EditorView {
             }
         }
         self.layout_cache.clear();
+        if let Some(offset) = self.state.poll_viewport_event() {
+            cx.emit(EditorEvent::ViewportByteChanged(offset));
+        }
         cx.emit(EditorEvent::ModeChanged(to));
+        cx.notify();
+    }
+
+    fn on_toggle_focus_mode(
+        &mut self,
+        _: &ToggleFocusMode,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_focus_mode(cx);
+    }
+
+    fn on_toggle_typewriter_mode(
+        &mut self,
+        _: &ToggleTypewriterMode,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_typewriter_mode(cx);
+    }
+
+    fn on_indent_line(&mut self, _: &IndentLine, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.indent_line() {
+            self.after_edit(cx);
+        }
+    }
+
+    fn on_outdent_line(&mut self, _: &OutdentLine, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.outdent_line() {
+            self.after_edit(cx);
+        }
+    }
+
+    // ---- Canvas context menu ---------------------------------------------
+
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        self.state.set_focused(true);
+        self.context_menu.open_at(event.position);
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.is_open() && event.keystroke.key == "escape" {
+            cx.stop_propagation();
+            self.close_context_menu(window, cx);
+        }
+    }
+
+    pub(crate) fn close_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.close() {
+            // Always hand focus back to the canvas handle on dismissal.
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let selection = self.state.selection();
+        if selection.is_collapsed() {
+            return None;
+        }
+        Some(self.state.text()[selection.range()].to_owned())
+    }
+
+    pub(crate) fn activate_context_menu_action(
+        &mut self,
+        action: ContextMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu.close();
+        match action {
+            ContextMenuAction::Bold => {
+                self.state.toggle_bold();
+                self.after_edit(cx);
+            }
+            ContextMenuAction::Italic => {
+                self.state.toggle_italic();
+                self.after_edit(cx);
+            }
+            ContextMenuAction::Link => {
+                self.state.insert_link();
+                self.after_edit(cx);
+            }
+            ContextMenuAction::Heading(level) => {
+                self.state.set_heading(level);
+                self.after_edit(cx);
+            }
+            ContextMenuAction::Paragraph => {
+                self.state.set_paragraph();
+                self.after_edit(cx);
+            }
+            ContextMenuAction::Cut => {
+                if let Some(text) = self.selected_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.state.insert_text("");
+                    self.after_edit(cx);
+                }
+            }
+            ContextMenuAction::Copy => {
+                if let Some(text) = self.selected_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            ContextMenuAction::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.state.insert_text(&text);
+                    self.after_edit(cx);
+                }
+            }
+            ContextMenuAction::ToggleSourceMode => {
+                self.toggle_source_mode(&ToggleSourceMode, window, cx);
+            }
+            ContextMenuAction::ToggleFocusMode => {
+                self.toggle_focus_mode(cx);
+            }
+            ContextMenuAction::ToggleTypewriterMode => {
+                self.toggle_typewriter_mode(cx);
+            }
+        }
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -1471,6 +2162,26 @@ impl Render for EditorView {
             }
         };
 
+        let menu_overlay: Option<AnyElement> = self.context_menu.state().map(|menu| {
+            let checked = ContextMenuChecked {
+                mode: self.state.mode(),
+                focus_mode: self.state.focus_mode(),
+                typewriter_mode: self.state.typewriter_mode(),
+            };
+            deferred(
+                anchored()
+                    .position(menu.position())
+                    .snap_to_window_with_margin(Edges::all(px(self.theme.spacing.sm)))
+                    .child(render_context_menu(
+                        &self.theme,
+                        checked,
+                        view_entity.clone(),
+                    )),
+            )
+            .with_priority(1)
+            .into_any_element()
+        });
+
         div()
             .key_context(EDITOR_CONTEXT)
             .track_focus(&self.focus_handle)
@@ -1501,14 +2212,21 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::enter))
             .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::on_toggle_focus_mode))
+            .on_action(cx.listener(Self::on_toggle_typewriter_mode))
+            .on_action(cx.listener(Self::on_indent_line))
+            .on_action(cx.listener(Self::on_outdent_line))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_key_down(cx.listener(Self::on_key_down))
             .child(EditorInputElement {
                 view: view_entity,
                 child: content,
             })
+            .children(menu_overlay)
     }
 }
 
@@ -1552,6 +2270,10 @@ impl Element for EditorInputElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         self.child.prepaint(window, cx);
+        // Visible rows have now recorded fresh geometry in `layout_cache`;
+        // resolve any pending typewriter-centre request against it.
+        let view = self.view.clone();
+        view.update(cx, |view, cx| view.resolve_typewriter_center(cx));
     }
 
     fn paint(

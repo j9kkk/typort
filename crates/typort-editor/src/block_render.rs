@@ -165,6 +165,9 @@ pub struct RowVisual {
     /// code block (hidden while the caret is inside the block so the fence
     /// line itself is editable).
     pub language_label: Option<String>,
+    /// Opacity multiplier applied to the row in focus mode (`1.0` = fully
+    /// opaque; non-active blocks use `ThemeTokens::focus_dim_opacity`).
+    pub dim_opacity: f32,
 }
 
 impl Default for RowVisual {
@@ -187,8 +190,18 @@ impl Default for RowVisual {
             min_height: 0.0,
             task_toggle: None,
             language_label: None,
+            dim_opacity: 1.0,
         }
     }
+}
+
+/// Search-match highlight ranges in a row's local display byte space.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchHighlights {
+    /// Every match intersecting the row (including the active one).
+    pub matches: Vec<Range<usize>>,
+    /// The currently active match, when it intersects this row.
+    pub active: Option<Range<usize>>,
 }
 
 /// View-dependent decorations applied while shaping a row.
@@ -200,6 +213,10 @@ pub struct RowDecorations {
     pub caret: Option<usize>,
     /// IME pre-edit range in the row's display byte space.
     pub marked: Option<Range<usize>>,
+    /// In-document search match backgrounds in display byte space.
+    pub search_matches: Vec<Range<usize>>,
+    /// Active search match background in display byte space.
+    pub search_active: Option<Range<usize>>,
 }
 
 /// Cached geometry for a shaped line, used by mouse hit-testing.
@@ -534,7 +551,107 @@ pub fn assemble_spans(
     spans
 }
 
-/// Convert a theme color to GPUI's linear-friendly RGBA struct.
+/// Scale the alpha of a theme color by `opacity` (`0.0..=1.0`).
+fn scale_alpha(color: Color, opacity: f32) -> Color {
+    let factor = opacity.clamp(0.0, 1.0);
+    let alpha = (f32::from(color.a) * factor).round().clamp(0.0, 255.0) as u8;
+    color.with_alpha(alpha)
+}
+
+/// Apply focus-mode dimming to a fully built row visual.
+///
+/// Non-active blocks in focus mode render at `ThemeTokens::focus_dim_opacity`;
+/// the active block stays at `1.0`. Every color token (text spans, inline
+/// backgrounds, row background, bars, borders, rules) is scaled by the same
+/// factor so no component-private color is introduced.
+pub fn apply_focus_dim(visual: &mut RowVisual, opacity: f32) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    visual.dim_opacity = opacity;
+    if opacity >= 1.0 {
+        return;
+    }
+    for line in &mut visual.lines {
+        for span in &mut line.spans {
+            span.color = scale_alpha(span.color, opacity);
+            span.background = span.background.map(|color| scale_alpha(color, opacity));
+        }
+    }
+    visual.background = visual.background.map(|color| scale_alpha(color, opacity));
+    visual.left_bar = visual.left_bar.map(|color| scale_alpha(color, opacity));
+    visual.border = visual.border.map(|color| scale_alpha(color, opacity));
+    visual.hr_color = visual.hr_color.map(|color| scale_alpha(color, opacity));
+}
+
+/// Theme color used for search match backgrounds (active vs regular).
+pub fn search_highlight_color(active: bool, theme: &ThemeTokens) -> Color {
+    if active {
+        theme.search_match_active_bg
+    } else {
+        theme.search_match_bg
+    }
+}
+
+fn ranges_overlap(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+/// Resolve decoration search ranges into paint runs, emitting each region
+/// exactly once.
+///
+/// `search_matches` already contains the active match, so painting both the
+/// regular run and the active run for the same range would alpha-blend two
+/// translucent `ThemeTokens` colors and drift away from the token palette.
+/// Any regular range overlapping `search_active` is skipped; the active range
+/// is emitted once with `search_match_active_bg`.
+pub fn search_highlight_runs(
+    search_matches: &[Range<usize>],
+    search_active: Option<Range<usize>>,
+    theme: &ThemeTokens,
+) -> Vec<(Range<usize>, Color)> {
+    let mut runs = Vec::with_capacity(search_matches.len() + usize::from(search_active.is_some()));
+    for range in search_matches {
+        if search_active
+            .as_ref()
+            .is_some_and(|active| ranges_overlap(range, active))
+        {
+            continue;
+        }
+        runs.push((range.clone(), search_highlight_color(false, theme)));
+    }
+    if let Some(active) = search_active {
+        runs.push((active, search_highlight_color(true, theme)));
+    }
+    runs
+}
+
+/// Map document search matches into one Live-preview block's display byte
+/// space, so concealed syntax markers do not shift the highlight.
+pub fn search_highlights_for_block(
+    projected: &ProjectedBlock,
+    matches: &[typort_core::SearchMatch],
+    active_index: Option<usize>,
+) -> SearchHighlights {
+    let mut highlights = SearchHighlights::default();
+    let block_range = &projected.block_range;
+    for (index, hit) in matches.iter().enumerate() {
+        let start = hit.range.start.max(block_range.start);
+        let end = hit.range.end.min(block_range.end);
+        if end <= start {
+            continue;
+        }
+        let display_start = projected.offset_map.buffer_to_display(start);
+        let display_end = projected.offset_map.buffer_to_display(end);
+        if display_end <= display_start {
+            continue;
+        }
+        let range = display_start..display_end;
+        if active_index == Some(index) {
+            highlights.active = Some(range.clone());
+        }
+        highlights.matches.push(range);
+    }
+    highlights
+}
 pub fn to_rgba(color: Color) -> Rgba {
     let [r, g, b, a] = color.to_rgba_f32();
     Rgba { r, g, b, a }
@@ -679,6 +796,7 @@ pub struct RenderedRow {
     pub fallback_offset: ByteOffset,
     pub selection: Option<Range<usize>>,
     pub caret: Option<usize>,
+    pub search_highlights: Vec<(Range<usize>, Hsla)>,
     pub selection_bg: Hsla,
     pub caret_color: Hsla,
     pub caret_width: Pixels,
@@ -769,7 +887,10 @@ impl Element for RowElement {
             let run = TextRun {
                 len: label.len(),
                 font: font_for(&theme, true, theme.typography.font_weight_medium, false),
-                color: to_hsla(theme.syntax_code_block_border),
+                color: to_hsla(scale_alpha(
+                    theme.syntax_code_block_border,
+                    visual.dim_opacity,
+                )),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -812,6 +933,15 @@ impl Element for RowElement {
             stamp: 0,
         });
 
+        let search_highlights: Vec<(Range<usize>, Hsla)> = search_highlight_runs(
+            &decorations.search_matches,
+            decorations.search_active.clone(),
+            &theme,
+        )
+        .into_iter()
+        .map(|(range, color)| (range, to_hsla(color)))
+        .collect();
+
         let rendered = RenderedRow {
             lines,
             task_toggle,
@@ -820,6 +950,7 @@ impl Element for RowElement {
             fallback_offset,
             selection: decorations.selection,
             caret: decorations.caret,
+            search_highlights,
             selection_bg: to_hsla(theme.selection_bg),
             caret_color: to_hsla(theme.caret),
             caret_width: px(theme.border_width * 1.5),
@@ -890,6 +1021,28 @@ impl Element for RowElement {
                 window.paint_quad(fill(line_bounds, to_hsla(color)));
             }
             return;
+        }
+
+        // Search match backgrounds sit behind selection and text: regular
+        // matches use `search_match_bg`, the active match emphasises with
+        // `search_match_active_bg`.
+        for (range, color) in &rendered.search_highlights {
+            for line in &rendered.lines {
+                let start = range.start.max(line.display_range.start);
+                let end = range.end.min(line.display_range.end);
+                if end <= start {
+                    continue;
+                }
+                let local_start = start - line.display_range.start;
+                let local_end = end - line.display_range.start;
+                let x1 = line.origin.x + line.shaped.x_for_index(local_start);
+                let x2 = line.origin.x + line.shaped.x_for_index(local_end);
+                if x2 > x1 {
+                    let rect =
+                        Bounds::new(point(x1, line.origin.y), size(x2 - x1, line.line_height));
+                    window.paint_quad(fill(rect, *color));
+                }
+            }
         }
 
         // Selection backgrounds behind the text.

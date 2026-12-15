@@ -3,12 +3,36 @@
 
 use std::ops::Range;
 
-use typort_core::{BlockKind, InlineKind, StyleKind};
+use typort_core::{BlockKind, InlineKind, SearchMatch, StyleKind};
 use typort_theme::ThemeTokens;
 
-use crate::block_render::{RowVisual, TextStyle, VisualLine, assemble_spans, syntax_class_color};
+use crate::block_render::{
+    RowVisual, SearchHighlights, TextStyle, VisualLine, assemble_spans, syntax_class_color,
+};
 use crate::highlight::highlight_code;
 use crate::view::EditorState;
+
+/// Map document search matches into one Source-mode line's local byte space.
+pub fn search_highlights_for_source_line(
+    line_range: &Range<typort_core::ByteOffset>,
+    matches: &[SearchMatch],
+    active_index: Option<usize>,
+) -> SearchHighlights {
+    let mut highlights = SearchHighlights::default();
+    for (index, hit) in matches.iter().enumerate() {
+        let start = hit.range.start.max(line_range.start);
+        let end = hit.range.end.min(line_range.end);
+        if end <= start {
+            continue;
+        }
+        let range = start - line_range.start..end - line_range.start;
+        if active_index == Some(index) {
+            highlights.active = Some(range.clone());
+        }
+        highlights.matches.push(range);
+    }
+    highlights
+}
 
 /// Build the source-mode visual for one document line.
 ///
