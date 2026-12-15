@@ -7,8 +7,11 @@
 //! `Mod+B/I/K/1..6/0`) come from [`typort_editor::key_bindings`].
 
 mod file_ops;
+mod find_bar;
+mod palette;
 mod sidebar;
 mod statusbar;
+mod text_field;
 mod titlebar;
 mod workspace;
 
@@ -16,7 +19,7 @@ use gpui::{
     App, Bounds, KeyBinding, Menu, MenuItem, Pixels, WindowBounds, WindowOptions, actions, point,
     prelude::*, px, size,
 };
-use workspace::{WORKSPACE_CONTEXT, WorkspaceView};
+use workspace::{OVERLAY_CONTEXT, WORKSPACE_CONTEXT, WorkspaceView};
 
 actions!(
     typort_app,
@@ -29,7 +32,13 @@ actions!(
         OpenFolder,
         WorkspaceSearch,
         ToggleTheme,
-        Quit
+        Quit,
+        OpenFind,
+        OpenReplace,
+        QuickOpen,
+        CommandPalette,
+        ToggleZenMode,
+        DismissOverlay
     ]
 );
 
@@ -99,10 +108,50 @@ pub const fn workspace_search_keystroke(macos: bool) -> &'static str {
     if macos { "cmd-shift-f" } else { "ctrl-shift-f" }
 }
 
-/// Global shortcuts owned by the shell: File actions and the three sidebar
-/// actions use the platform primary modifier; workspace-level source toggle
-/// backs up the editor binding; macOS binds Cmd+Q to Quit. Editor-local
-/// bindings are appended untouched.
+/// `Mod+F`: open the floating find bar (and focus its query field).
+pub const fn open_find_keystroke(macos: bool) -> &'static str {
+    if macos { "cmd-f" } else { "ctrl-f" }
+}
+
+/// `Mod+H`: open the floating find/replace bar (replace row visible). On
+/// macOS `Cmd+H` is the system "Hide" shortcut, so the binding still lives in
+/// the workspace keymap as the card contract requires.
+pub const fn open_replace_keystroke(macos: bool) -> &'static str {
+    if macos { "cmd-h" } else { "ctrl-h" }
+}
+
+/// `Mod+P`: Quick Open (workspace Markdown files, fuzzy subsequence).
+pub const fn quick_open_keystroke(macos: bool) -> &'static str {
+    if macos { "cmd-p" } else { "ctrl-p" }
+}
+
+/// `Mod+Shift+P`: Command Palette (same overlay, command mode).
+pub const fn command_palette_keystroke(macos: bool) -> &'static str {
+    if macos { "cmd-shift-p" } else { "ctrl-shift-p" }
+}
+
+/// `Mod+Shift+Enter`: toggle Zen mode (hide titlebar/sidebar/statusbar).
+pub const fn toggle_zen_keystroke(macos: bool) -> &'static str {
+    if macos {
+        "cmd-shift-enter"
+    } else {
+        "ctrl-shift-enter"
+    }
+}
+
+/// `Esc` only fires `DismissOverlay` inside the overlay containers; the
+/// workspace root key listener routes the same priority as a bubble fallback
+/// when focus is elsewhere (Zen-only, or focus on a shell control).
+pub const fn dismiss_overlay_keystroke() -> &'static str {
+    "escape"
+}
+
+/// Global shortcuts owned by the shell: File actions, sidebar actions and the
+/// M2 overlay/Zen actions (find, replace, quick open, command palette, Zen)
+/// use the platform primary modifier; workspace-level source toggle backs up
+/// the editor binding; `DismissOverlay` (`Esc`) is scoped to
+/// [`OVERLAY_CONTEXT`]; macOS binds Cmd+Q to Quit. Editor-local bindings are
+/// appended untouched.
 fn app_key_bindings() -> Vec<KeyBinding> {
     app_key_bindings_for(cfg!(target_os = "macos"))
 }
@@ -145,6 +194,32 @@ fn app_key_bindings_for(macos: bool) -> Vec<KeyBinding> {
         WorkspaceSearch,
         None,
     ));
+    bindings.push(KeyBinding::new(open_find_keystroke(macos), OpenFind, None));
+    bindings.push(KeyBinding::new(
+        open_replace_keystroke(macos),
+        OpenReplace,
+        None,
+    ));
+    bindings.push(KeyBinding::new(
+        quick_open_keystroke(macos),
+        QuickOpen,
+        None,
+    ));
+    bindings.push(KeyBinding::new(
+        command_palette_keystroke(macos),
+        CommandPalette,
+        None,
+    ));
+    bindings.push(KeyBinding::new(
+        toggle_zen_keystroke(macos),
+        ToggleZenMode,
+        None,
+    ));
+    bindings.push(KeyBinding::new(
+        dismiss_overlay_keystroke(),
+        DismissOverlay,
+        Some(OVERLAY_CONTEXT),
+    ));
     if let Some(keystroke) = quit_shortcut(macos) {
         bindings.push(KeyBinding::new(keystroke, Quit, None));
     }
@@ -178,6 +253,9 @@ fn app_menus() -> Vec<Menu> {
         MenuItem::action("Redo", typort_editor::Redo),
         MenuItem::separator(),
         MenuItem::action("Select All", typort_editor::SelectAll),
+        MenuItem::separator(),
+        MenuItem::action("Find…", OpenFind),
+        MenuItem::action("Replace…", OpenReplace),
     ]));
 
     menus.push(Menu::new("Format").items([
@@ -200,6 +278,11 @@ fn app_menus() -> Vec<Menu> {
         MenuItem::separator(),
         MenuItem::action("Source Mode", typort_editor::ToggleSourceMode),
         MenuItem::separator(),
+        MenuItem::action("Quick Open…", QuickOpen),
+        MenuItem::action("Command Palette…", CommandPalette),
+        MenuItem::separator(),
+        MenuItem::action("Zen Mode", ToggleZenMode),
+        MenuItem::separator(),
         MenuItem::action("Toggle Light/Dark Theme", ToggleTheme),
     ]));
 
@@ -217,22 +300,40 @@ mod tests {
     #[test]
     fn shell_bindings_add_file_sidebar_workspace_and_quit_shortcuts() {
         let editor = typort_editor::key_bindings();
-        // File New/Open/Save/SaveAs (4) + sidebar ToggleSidebar/OpenFolder/
-        // WorkspaceSearch (3) + workspace-level Mod+/ (1) (+ Cmd+Q on macOS).
+        // File New/Open/Save/SaveAs (4) + ToggleSidebar/OpenFolder/
+        // WorkspaceSearch (3) + workspace-level Mod+/ (1) + OpenFind/
+        // OpenReplace/QuickOpen/CommandPalette/ToggleZenMode/DismissOverlay
+        // (6) (+ Cmd+Q on macOS).
         assert_eq!(
             app_key_bindings_for(false).len(),
-            editor.len() + 4 + 3 + 1,
+            editor.len() + 4 + 3 + 1 + 6,
             "non-macOS shell bindings"
         );
         assert_eq!(
             app_key_bindings_for(true).len(),
-            editor.len() + 4 + 3 + 1 + 1,
+            editor.len() + 4 + 3 + 1 + 6 + 1,
             "macOS shell bindings include Cmd+Q"
         );
         assert_eq!(
             app_key_bindings().len(),
-            editor.len() + 4 + 3 + 1 + usize::from(cfg!(target_os = "macos"))
+            editor.len() + 4 + 3 + 1 + 6 + usize::from(cfg!(target_os = "macos"))
         );
+    }
+
+    #[test]
+    fn overlay_and_zen_shortcuts_match_card_contract() {
+        assert_eq!(open_find_keystroke(false), "ctrl-f");
+        assert_eq!(open_find_keystroke(true), "cmd-f");
+        assert_eq!(open_replace_keystroke(false), "ctrl-h");
+        assert_eq!(open_replace_keystroke(true), "cmd-h");
+        assert_eq!(quick_open_keystroke(false), "ctrl-p");
+        assert_eq!(quick_open_keystroke(true), "cmd-p");
+        assert_eq!(command_palette_keystroke(false), "ctrl-shift-p");
+        assert_eq!(command_palette_keystroke(true), "cmd-shift-p");
+        assert_eq!(toggle_zen_keystroke(false), "ctrl-shift-enter");
+        assert_eq!(toggle_zen_keystroke(true), "cmd-shift-enter");
+        assert_eq!(dismiss_overlay_keystroke(), "escape");
+        assert_eq!(OVERLAY_CONTEXT, "TyportOverlay");
     }
 
     #[test]
@@ -287,9 +388,14 @@ mod tests {
         // Bold, Italic, Link, separator, Paragraph, Heading 1..=6.
         assert_eq!(format.items.len(), 11);
 
+        let edit = menu_named(&menus, "Edit").expect("Edit menu");
+        // Undo, Redo, separator, Select All, separator, Find…, Replace….
+        assert_eq!(edit.items.len(), 7);
+
         let view = menu_named(&menus, "View").expect("View menu");
-        // Toggle Sidebar, Workspace Search, separator, Source Mode,
-        // separator, Toggle Light/Dark Theme.
-        assert_eq!(view.items.len(), 6);
+        // Toggle Sidebar, Workspace Search, separator, Source Mode, separator,
+        // Quick Open…, Command Palette…, separator, Zen Mode, separator,
+        // Toggle Light/Dark Theme.
+        assert_eq!(view.items.len(), 11);
     }
 }
