@@ -14,5 +14,6 @@ unused_dependencies = "allow"
 
 [dependencies]
 gpui.workspace = true
+syntect.workspace = true
 typort-core.workspace = true
 typort-theme.workspace = true

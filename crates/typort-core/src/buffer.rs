@@ -208,31 +208,14 @@ impl TextBuffer {
     ///
     /// Exposed for deterministic tests/replay of the 500ms typing merge window.
     pub fn apply_edit_at(&mut self, op: EditOp, now_ms: u64) -> EditOp {
-        let len = self.rope.len_bytes();
-        let start = snap_byte(&self.rope, op.range.start.min(len));
-        let end = snap_byte(&self.rope, op.range.end.min(len)).max(start);
-        let normalized = EditOp {
-            range: start..end,
-            inserted: op.inserted,
-        };
-
-        let removed_is_empty = normalized.range.is_empty();
-        // `ropey` indexing is char-based; translate UTF-8 byte offsets first.
-        let char_start = self.rope.byte_to_char(normalized.range.start);
-        let char_end = self.rope.byte_to_char(normalized.range.end);
-        let removed = self.rope.slice(char_start..char_end).to_string();
-        let inverse = EditOp {
-            range: normalized.range.start..normalized.range.start + normalized.inserted.len(),
-            inserted: removed,
-        };
         let selection_before = self.selection;
-
-        if char_end > char_start {
-            self.rope.remove(char_start..char_end);
-        }
-        if !normalized.inserted.is_empty() {
-            self.rope.insert(char_start, &normalized.inserted);
-        }
+        let removed_is_empty = {
+            let len = self.rope.len_bytes();
+            let start = snap_byte(&self.rope, op.range.start.min(len));
+            let end = snap_byte(&self.rope, op.range.end.min(len)).max(start);
+            start == end
+        };
+        let (normalized, inverse) = self.normalize_and_apply(op);
         self.version += 1;
 
         let caret = normalized.range.start + normalized.inserted.len();
@@ -251,6 +234,74 @@ impl TextBuffer {
         self.history.record(transaction);
 
         inverse
+    }
+
+    /// Apply an edit without recording an undo transaction.
+    ///
+    /// Used for transient IME pre-edit updates so typing pinyin does not
+    /// pollute the undo stack; the caller records one combined transaction
+    /// when the composition commits. Returns the inverse operation, mirroring
+    /// [`TextBuffer::apply_edit`].
+    pub fn apply_untracked_edit(&mut self, op: EditOp) -> EditOp {
+        let (normalized, inverse) = self.normalize_and_apply(op);
+        self.version += 1;
+        let caret = normalized.range.start + normalized.inserted.len();
+        self.selection = Selection::collapsed(caret);
+        inverse
+    }
+
+    /// Record a completed IME composition as one undoable transaction without
+    /// changing the buffer text.
+    ///
+    /// `before` restores the document state prior to the composition and
+    /// `after` re-applies the committed replacement from that state.
+    pub fn record_composition(
+        &mut self,
+        before: EditOp,
+        after: EditOp,
+        selection_before: Selection,
+        selection_after: Selection,
+    ) {
+        let now_ms = self.origin.elapsed().as_millis() as u64;
+        let kind = EditKind::classify(&after, after.range.is_empty());
+        self.history.record(Transaction::new(
+            before,
+            after,
+            selection_before,
+            selection_after,
+            now_ms,
+            kind,
+        ));
+    }
+
+    /// Normalize byte offsets, mutate the Rope and return the normalized edit
+    /// plus its inverse. History/version/selection bookkeeping stays with the
+    /// caller so tracked and untracked edits share one code path.
+    fn normalize_and_apply(&mut self, op: EditOp) -> (EditOp, EditOp) {
+        let len = self.rope.len_bytes();
+        let start = snap_byte(&self.rope, op.range.start.min(len));
+        let end = snap_byte(&self.rope, op.range.end.min(len)).max(start);
+        let normalized = EditOp {
+            range: start..end,
+            inserted: op.inserted,
+        };
+
+        // `ropey` indexing is char-based; translate UTF-8 byte offsets first.
+        let char_start = self.rope.byte_to_char(normalized.range.start);
+        let char_end = self.rope.byte_to_char(normalized.range.end);
+        let removed = self.rope.slice(char_start..char_end).to_string();
+        let inverse = EditOp {
+            range: normalized.range.start..normalized.range.start + normalized.inserted.len(),
+            inserted: removed,
+        };
+
+        if char_end > char_start {
+            self.rope.remove(char_start..char_end);
+        }
+        if !normalized.inserted.is_empty() {
+            self.rope.insert(char_start, &normalized.inserted);
+        }
+        (normalized, inverse)
     }
 
     /// Undo the most recent transaction and return the restored selection.

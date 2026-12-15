@@ -1,0 +1,152 @@
+//! Source-mode row rendering: raw Markdown with line numbers (gutter is added
+//! by [`crate::EditorView`]) and syntax coloring driven by `ThemeTokens`.
+
+use std::ops::Range;
+
+use typort_core::{BlockKind, InlineKind, StyleKind};
+use typort_theme::ThemeTokens;
+
+use crate::block_render::{RowVisual, TextStyle, VisualLine, assemble_spans, syntax_class_color};
+use crate::highlight::highlight_code;
+use crate::view::EditorState;
+
+/// Build the source-mode visual for one document line.
+///
+/// The returned line's [`VisualLine::range`] is `0..line_len` in the row's
+/// local display space (source rows map one-to-one to buffer lines).
+pub fn build_source_row_visual(
+    state: &EditorState,
+    line_idx: usize,
+    theme: &ThemeTokens,
+) -> RowVisual {
+    let buffer = state.buffer();
+    let lr = buffer.line_range(line_idx);
+    let text = &state.text()[lr.clone()];
+    let line_len = text.len();
+    let typo = &theme.typography;
+
+    let base = source_plain_style(theme);
+    let mut overlays: Vec<(Range<usize>, TextStyle)> = Vec::new();
+
+    let push_abs = |overlays: &mut Vec<(Range<usize>, TextStyle)>,
+                    abs: Range<typort_core::ByteOffset>,
+                    style: TextStyle| {
+        let start = abs.start.max(lr.start);
+        let end = abs.end.min(lr.end);
+        if end > start {
+            overlays.push((start - lr.start..end - lr.start, style));
+        }
+    };
+
+    for block in &state.ast().blocks {
+        if block.range.start > lr.end || block.range.end < lr.start {
+            continue;
+        }
+        match &block.kind {
+            BlockKind::Heading { marker_range, .. } => {
+                push_abs(&mut overlays, marker_range.clone(), marker_style(theme));
+            }
+            BlockKind::BlockQuote { marker_range, .. } => {
+                push_abs(&mut overlays, marker_range.clone(), marker_style(theme));
+            }
+            BlockKind::ListItem { marker_range, .. } => {
+                push_abs(&mut overlays, marker_range.clone(), marker_style(theme));
+            }
+            BlockKind::CodeFence {
+                language,
+                open_fence_range,
+                content_range,
+                close_fence_range,
+            } => {
+                push_abs(&mut overlays, open_fence_range.clone(), marker_style(theme));
+                if let Some(close) = close_fence_range {
+                    push_abs(&mut overlays, close.clone(), marker_style(theme));
+                }
+                if content_range.end > content_range.start
+                    && lr.end > content_range.start
+                    && lr.start < content_range.end
+                {
+                    let code = &state.text()[content_range.clone()];
+                    let spans = highlight_code(code, language.as_deref());
+                    let line_in_content = lr.start.max(content_range.start) - content_range.start;
+                    for span in spans.iter() {
+                        let line_end_in_content =
+                            lr.end.min(content_range.end) - content_range.start;
+                        let start = span.range.start.max(line_in_content);
+                        let end = span.range.end.min(line_end_in_content);
+                        if end > start {
+                            let abs_start = content_range.start + start;
+                            let abs_end = content_range.start + end;
+                            let mut style = base.clone();
+                            style.color = syntax_class_color(span.class, theme);
+                            overlays.push((abs_start - lr.start..abs_end - lr.start, style));
+                        }
+                    }
+                }
+            }
+            BlockKind::ThematicBreak => {
+                push_abs(&mut overlays, block.range.clone(), marker_style(theme));
+            }
+            BlockKind::Paragraph | BlockKind::Blank => {}
+        }
+
+        for span in &block.inlines {
+            if span.range.end <= lr.start || span.range.start >= lr.end {
+                continue;
+            }
+            let marker = marker_style(theme);
+            push_abs(
+                &mut overlays,
+                span.range.start..span.content_range.start,
+                marker.clone(),
+            );
+            push_abs(
+                &mut overlays,
+                span.content_range.end..span.range.end,
+                marker,
+            );
+            let content_style = inline_style(&span.kind, theme);
+            push_abs(&mut overlays, span.content_range.clone(), content_style);
+        }
+    }
+
+    let spans = assemble_spans(line_len, &base, &overlays, true);
+    let line = VisualLine {
+        text: text.to_owned(),
+        range: 0..line_len,
+        font_size: typo.font_size_code,
+        line_height: typo.line_height_code,
+        spans,
+    };
+
+    RowVisual {
+        lines: vec![line],
+        ..RowVisual::default()
+    }
+}
+
+fn source_plain_style(theme: &ThemeTokens) -> TextStyle {
+    crate::block_render::source_text_style(
+        theme.text_primary,
+        theme.typography.font_weight_regular,
+        false,
+        false,
+        true,
+        None,
+    )
+}
+
+fn marker_style(theme: &ThemeTokens) -> TextStyle {
+    TextStyle::from_kind(StyleKind::SyntaxMarker, theme)
+}
+
+fn inline_style(kind: &InlineKind, theme: &ThemeTokens) -> TextStyle {
+    let style = match kind {
+        InlineKind::Bold => StyleKind::Bold,
+        InlineKind::Italic => StyleKind::Italic,
+        InlineKind::Strikethrough => StyleKind::Strikethrough,
+        InlineKind::InlineCode => StyleKind::InlineCode,
+        InlineKind::Link { .. } => StyleKind::Link,
+    };
+    TextStyle::from_kind(style, theme)
+}
