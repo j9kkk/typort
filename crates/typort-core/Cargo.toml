@@ -7,6 +7,5 @@ publish = false
 [lints]
 workspace = true
 
-[dev-dependencies]
-# M1-2 promotes `ropey` to a regular dependency when `buffer.rs` lands.
+[dependencies]
 ropey.workspace = true
