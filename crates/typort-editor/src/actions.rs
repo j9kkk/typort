@@ -28,6 +28,10 @@ actions!(
         Delete,
         Enter,
         SelectAll,
+        ToggleFocusMode,
+        ToggleTypewriterMode,
+        IndentLine,
+        OutdentLine,
     ]
 );
 
@@ -94,6 +98,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("backspace", Backspace, ctx),
         KeyBinding::new("delete", Delete, ctx),
         KeyBinding::new("enter", Enter, ctx),
+        KeyBinding::new("f8", ToggleFocusMode, ctx),
+        KeyBinding::new("f9", ToggleTypewriterMode, ctx),
+        KeyBinding::new("tab", IndentLine, ctx),
+        KeyBinding::new("shift-tab", OutdentLine, ctx),
     ]);
     bindings
 }
@@ -105,9 +113,9 @@ mod tests {
     #[test]
     fn keymap_covers_source_toggle_format_and_navigation_shortcuts() {
         let bindings = key_bindings();
-        // 14 primary-modifier bindings + 15 navigation/edit bindings (+1
-        // Ctrl+Y redo on Windows/Linux).
-        let expected = if cfg!(target_os = "macos") { 29 } else { 30 };
+        // 14 primary-modifier bindings + 15 navigation/edit bindings + 4
+        // immersion/smart-edit bindings (+1 Ctrl+Y redo on Windows/Linux).
+        let expected = if cfg!(target_os = "macos") { 33 } else { 34 };
         assert_eq!(bindings.len(), expected);
     }
 }
