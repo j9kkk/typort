@@ -452,6 +452,7 @@ impl SidebarState {
         self.tree = tree;
         self.collapsed_dirs.clear();
         self.tab = SidebarTab::Files;
+        self.visible = true;
         self.refresh_search();
     }
 
@@ -961,6 +962,7 @@ fn file_row(
         .id(("sidebar-file-row", index))
         .flex()
         .items_center()
+        .flex_shrink_0()
         .gap(px(spacing.xs))
         .w_full()
         .h(px(spacing.statusbar_height))
@@ -1055,6 +1057,7 @@ fn outline_view(
                 .id(("sidebar-outline-row", index))
                 .flex()
                 .items_center()
+                .flex_shrink_0()
                 .w_full()
                 .h(px(spacing.statusbar_height))
                 .pl(px(indent))
@@ -1271,12 +1274,13 @@ fn search_hit_row(
     let path_label = format!("{display_path}:{}", hit.line + 1);
     let preview = hit.preview.clone();
     let path = hit.path.clone();
-    let byte_offset = hit.byte_offset;
+    let line = hit.line;
 
     div()
         .id(("sidebar-search-hit", index))
         .flex()
         .flex_col()
+        .flex_shrink_0()
         .items_start()
         .gap(px(spacing.xxs))
         .w_full()
@@ -1288,7 +1292,7 @@ fn search_hit_row(
         .on_click(view_handler(
             view,
             move |this, _: &ClickEvent, window, cx| {
-                this.on_sidebar_search_hit_clicked(path.clone(), byte_offset, window, cx);
+                this.on_sidebar_search_hit_clicked(path.clone(), line, window, cx);
             },
         ))
         .child(
@@ -1740,6 +1744,40 @@ mod tests {
         assert_eq!(state.workspace_root(), Some(root.as_path()));
         assert_eq!(state.file_rows().len(), 1);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn open_workspace_expands_collapsed_sidebar_and_failed_open_keeps_it_collapsed() {
+        let first = temp_workspace("collapsed-open");
+        write_md(&first, "a.md", "# A\n");
+        let second = temp_workspace("collapsed-second");
+        write_md(&second, "b.md", "# B\n");
+
+        let mut state = SidebarState::new();
+        assert!(!state.toggle_visible());
+        assert!(!state.is_visible());
+
+        // A failed scan leaves both the old workspace and collapsed state alone.
+        assert!(state.open_workspace(first.join("missing")).is_err());
+        assert!(!state.is_visible());
+        assert_eq!(state.workspace_root(), None);
+
+        // Opening a workspace while collapsed expands the sidebar on Files.
+        state.open_workspace(first.clone()).unwrap();
+        assert!(state.is_visible());
+        assert_eq!(state.tab, SidebarTab::Files);
+        assert_eq!(state.workspace_root(), Some(first.as_path()));
+        assert_eq!(state.file_rows().len(), 1);
+
+        // Re-collapse, then switch workspace: expands again onto Files.
+        assert!(!state.toggle_visible());
+        state.open_workspace(second.clone()).unwrap();
+        assert!(state.is_visible());
+        assert_eq!(state.tab, SidebarTab::Files);
+        assert_eq!(state.workspace_root(), Some(second.as_path()));
+
+        let _ = fs::remove_dir_all(first);
+        let _ = fs::remove_dir_all(second);
     }
 
     #[test]

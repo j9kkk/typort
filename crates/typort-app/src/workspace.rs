@@ -20,7 +20,7 @@ use gpui::{
     MouseUpEvent, Pixels, Point, Render, Rgba, Subscription, UTF16Selection, Window, div, font, px,
     size,
 };
-use typort_core::{FileDocument, LineEnding};
+use typort_core::{FileDocument, LineEnding, TextBuffer};
 use typort_editor::{EditorEvent, EditorState, EditorView, ToggleSourceMode, ViewMode};
 use typort_theme::{Color, ThemeMode, ThemeTokens};
 
@@ -634,6 +634,14 @@ impl WorkspaceView {
     }
 
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if is_current_document(self.state.path(), &path) {
+            return true;
+        }
+        if switch_needs_flush(self.state.path(), self.state.should_autosave(), &path)
+            && !self.save_before_switch(window, cx)
+        {
+            return false;
+        }
         match file_ops::read_document(&path) {
             Ok(document) => {
                 self.replace_with_document(path, document, window, cx);
@@ -641,6 +649,34 @@ impl WorkspaceView {
             }
             Err(err) => {
                 self.state.set_error(format!("打开失败：{err}"));
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    /// Synchronously flushes a dirty on-disk document before switching files.
+    /// Returns `false` (and surfaces the error) when the write fails, so the
+    /// caller can abort the switch without dropping edits.
+    fn save_before_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.state.should_autosave() {
+            return true;
+        }
+        let Some(path) = self.state.path().map(Path::to_path_buf) else {
+            return true;
+        };
+        let text = self.editor.read(cx).state().text().to_owned();
+        let line_ending = self.state.line_ending();
+        match file_ops::save_document(&path, &text, line_ending) {
+            Ok(()) => {
+                self.state.mark_saved();
+                self.autosave_timer.cancel();
+                self.sync_window_title(window);
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.state.set_error(format!("保存失败，已中止切换：{err}"));
                 cx.notify();
                 false
             }
@@ -873,6 +909,14 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if is_current_document(self.state.path(), &path) {
+            // Already open: keep the editor buffer (and any unsaved edits,
+            // undo history and writing modes) intact, just focus it.
+            self.sidebar.set_active_file(Some(path));
+            self.focus_editor(window, cx);
+            cx.notify();
+            return;
+        }
         let _ = self.open_path(path, window, cx);
     }
 
@@ -892,14 +936,17 @@ impl WorkspaceView {
     pub(crate) fn on_sidebar_search_hit_clicked(
         &mut self,
         path: PathBuf,
-        byte_offset: usize,
+        line: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.open_path(path, window, cx) {
-            self.editor.update(cx, |editor, cx| {
-                editor.scroll_to_byte(byte_offset, false, cx)
-            });
+        let already_open = is_current_document(self.state.path(), &path);
+        if already_open || self.open_path(path, window, cx) {
+            // Resolve against the loaded LF buffer rather than passing the raw
+            // CRLF byte offset from `search_workspace`.
+            let offset = search_hit_offset_in_buffer(self.editor.read(cx).state().buffer(), line);
+            self.editor
+                .update(cx, |editor, cx| editor.scroll_to_byte(offset, false, cx));
             self.focus_editor(window, cx);
             cx.notify();
         }
@@ -939,7 +986,7 @@ impl WorkspaceView {
                 cx.stop_propagation();
                 let first_hit = self.sidebar.hits().first().cloned();
                 if let Some(hit) = first_hit {
-                    self.on_sidebar_search_hit_clicked(hit.path, hit.byte_offset, window, cx);
+                    self.on_sidebar_search_hit_clicked(hit.path, hit.line, window, cx);
                 }
             }
             "backspace" => {
@@ -1296,6 +1343,25 @@ impl Render for WorkspaceView {
     }
 }
 
+/// Whether `target` is already the active document; re-reading it would wipe
+/// unsaved edits, undo history and writing modes.
+fn is_current_document(current: Option<&Path>, target: &Path) -> bool {
+    current == Some(target)
+}
+
+/// A dirty document being switched away from must be flushed synchronously:
+/// replacing it cancels the pending autosave debounce before it can fire.
+fn switch_needs_flush(current: Option<&Path>, should_autosave: bool, target: &Path) -> bool {
+    current.is_some_and(|open| open != target) && should_autosave
+}
+
+/// Byte offset in the loaded LF-normalised buffer for a workspace search hit.
+/// `search_workspace` reports offsets in raw file bytes (CRLF included), so
+/// resolve via the hit's line index against the editor's own buffer instead.
+fn search_hit_offset_in_buffer(buffer: &TextBuffer, line: usize) -> usize {
+    buffer.line_range(line).start
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1519,6 +1585,52 @@ mod tests {
             display_name_or_default(Some(Path::new("/tmp/notes.md"))),
             "notes.md"
         );
+    }
+
+    #[test]
+    fn file_switch_plan_skips_current_file_and_flushes_dirty_other() {
+        let current = Path::new("/ws/a.md");
+        let other = Path::new("/ws/b.md");
+
+        assert!(is_current_document(Some(current), current));
+        assert!(!is_current_document(Some(current), other));
+        assert!(!is_current_document(None, other));
+
+        // Clicking the current file never switches or flushes it.
+        assert!(!switch_needs_flush(Some(current), true, current));
+        // Dirty file A switched to B must flush synchronously first.
+        assert!(switch_needs_flush(Some(current), true, other));
+        // Clean file, or an untitled doc with nothing autosavable, needs none.
+        assert!(!switch_needs_flush(Some(current), false, other));
+        assert!(!switch_needs_flush(None, false, other));
+    }
+
+    #[test]
+    fn crlf_search_hit_line_maps_to_lf_buffer_offset() {
+        let dir =
+            std::env::temp_dir().join(format!("typort-app-search-crlf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("crlf.md");
+        std::fs::write(&file, "# Title\r\n\r\nneedle here\r\n").unwrap();
+
+        let hits =
+            typort_core::search_workspace(&dir, "needle", typort_core::SearchOptions::default(), 8)
+                .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 2);
+        // Raw search offset counts both CRLFs; the loaded buffer is LF only.
+        assert_eq!(hits[0].byte_offset, 11);
+
+        let document = typort_core::read_file(&file).unwrap();
+        assert_eq!(document.text, "# Title\n\nneedle here\n");
+        let buffer = TextBuffer::from_str(&document.text);
+        let offset = search_hit_offset_in_buffer(&buffer, hits[0].line);
+        assert_eq!(offset, 9);
+        assert_eq!(&buffer.text()[offset..offset + "needle".len()], "needle");
+        assert_ne!(offset, hits[0].byte_offset);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
