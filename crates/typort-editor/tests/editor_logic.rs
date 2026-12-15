@@ -355,3 +355,66 @@ fn rows_and_keymap_smoke() {
     assert!(!highlight_code("fn f() {}", Some("rust")).is_empty());
     assert!(!key_bindings().is_empty());
 }
+
+#[test]
+fn collapsed_caret_toggle_bold_and_italic_safe_on_multibyte_text() {
+    let mut s = state("你好");
+    s.set_selection(Selection::collapsed(3));
+    // Before the fix this sliced &str at a non-char-boundary and panicked.
+    s.toggle_bold();
+    assert_eq!(s.text(), "你****好");
+    assert_eq!(s.selection(), Selection::collapsed(5));
+    s.toggle_bold();
+    assert_eq!(s.text(), "你好");
+    assert_eq!(s.selection(), Selection::collapsed(3));
+
+    s.toggle_italic();
+    assert_eq!(s.text(), "你**好");
+    assert_eq!(s.selection(), Selection::collapsed(4));
+    s.toggle_italic();
+    assert_eq!(s.text(), "你好");
+    assert_eq!(s.selection(), Selection::collapsed(3));
+
+    let mut emoji = state("😀");
+    emoji.set_selection(Selection::collapsed(4));
+    emoji.toggle_bold();
+    assert_eq!(emoji.text(), "😀****");
+    assert_eq!(emoji.selection(), Selection::collapsed(6));
+    emoji.toggle_bold();
+    assert_eq!(emoji.text(), "😀");
+    assert_eq!(emoji.selection(), Selection::collapsed(4));
+
+    // Text ending in `**` with an italic toggle must remove the intended pair.
+    let mut trailing = state("你**");
+    trailing.set_selection(Selection::collapsed(4));
+    trailing.toggle_bold();
+    assert_eq!(trailing.text(), "你******");
+    trailing.toggle_bold();
+    assert_eq!(trailing.text(), "你**");
+}
+
+#[test]
+fn ime_preedit_undo_semantics_from_editor_state() {
+    let mut s = state("你好");
+    s.set_selection(Selection::collapsed(s.buffer().len_bytes()));
+    replace_and_mark_text(&mut s, None, "shi", None);
+    replace_and_mark_text(&mut s, None, "shijie", None);
+    assert_eq!(s.buffer().undo_len(), 0);
+    replace_text(&mut s, None, "世界");
+    assert_eq!(s.text(), "你好世界");
+    assert_eq!(s.buffer().undo_len(), 1);
+    assert!(s.undo());
+    assert_eq!(s.text(), "你好");
+    assert_eq!(s.selection(), Selection::collapsed("你好".len()));
+    assert!(s.redo());
+    assert_eq!(s.text(), "你好世界");
+
+    // Selection movement drops the mark; empty preedit cancels cleanly.
+    s.set_selection(Selection::collapsed(0));
+    replace_and_mark_text(&mut s, None, "abc", None);
+    assert!(s.ime().is_marked());
+    let undo_before = s.buffer().undo_len();
+    replace_and_mark_text(&mut s, None, "", None);
+    assert_eq!(s.buffer().undo_len(), undo_before);
+    assert!(!s.ime().is_marked());
+}

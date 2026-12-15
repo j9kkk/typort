@@ -161,6 +161,10 @@ pub struct RowVisual {
     pub hr_thickness: f32,
     pub min_height: f32,
     pub task_toggle: Option<TaskToggle>,
+    /// Language label painted at the top-right corner of an inactive fenced
+    /// code block (hidden while the caret is inside the block so the fence
+    /// line itself is editable).
+    pub language_label: Option<String>,
 }
 
 impl Default for RowVisual {
@@ -182,6 +186,7 @@ impl Default for RowVisual {
             hr_thickness: 1.0,
             min_height: 0.0,
             task_toggle: None,
+            language_label: None,
         }
     }
 }
@@ -322,7 +327,7 @@ pub fn build_block_row_visual(
             task: Some(checked),
             marker_range,
             ..
-        } => {
+        } if !projected.reveal_syntax => {
             let display_range = offset_map.buffer_to_display(marker_range.start)
                 ..offset_map
                     .buffer_to_display(marker_range.end)
@@ -422,6 +427,17 @@ pub fn build_block_row_visual(
             visual.padding_right = theme.spacing.code_block_padding_x;
             visual.padding_top = theme.spacing.code_block_padding_y;
             visual.padding_bottom = theme.spacing.code_block_padding_y;
+            if !projected.reveal_syntax
+                && let BlockKind::CodeFence {
+                    language: Some(language),
+                    ..
+                } = &block.kind
+            {
+                let label = language.trim();
+                if !label.is_empty() {
+                    visual.language_label = Some(label.to_owned());
+                }
+            }
         }
         BlockKind::Blank => {
             visual.min_height = theme.spacing.paragraph_gap;
@@ -555,11 +571,13 @@ fn build_text_runs(
     let text = &visual.text;
     let line_len = text.len();
     let marked_local = decorations.marked.as_ref().and_then(|marked| {
-        let start = marked.start.max(visual.range.start) - visual.range.start;
-        let end = marked.end.min(visual.range.end) - visual.range.start;
-        if end <= start {
+        let raw_start = marked.start.max(visual.range.start);
+        let raw_end = marked.end.min(visual.range.end);
+        if raw_end <= raw_start {
             return None;
         }
+        let start = raw_start - visual.range.start;
+        let end = raw_end - visual.range.start;
         let start = snap_char_boundary(text, start.min(line_len));
         let end = snap_char_boundary(text, end.min(line_len));
         (end > start).then_some(start..end)
@@ -594,13 +612,13 @@ fn build_text_runs(
                 .is_some_and(|marked| start >= marked.start && end <= marked.end);
             let underline = if marked {
                 Some(UnderlineStyle {
-                    thickness: px(1.0),
+                    thickness: px(theme.border_width),
                     color: Some(to_hsla(theme.caret)),
                     wavy: false,
                 })
             } else if span.underline {
                 Some(UnderlineStyle {
-                    thickness: px(1.0),
+                    thickness: px(theme.border_width),
                     color: Some(to_hsla(span.color)),
                     wavy: false,
                 })
@@ -608,7 +626,7 @@ fn build_text_runs(
                 None
             };
             let strikethrough = span.strikethrough.then(|| StrikethroughStyle {
-                thickness: px(1.0),
+                thickness: px(theme.border_width),
                 color: Some(to_hsla(span.color)),
             });
             runs.push(TextRun {
@@ -656,6 +674,8 @@ pub struct RowElement {
 pub struct RenderedRow {
     pub lines: Vec<LineGeometry>,
     pub task_toggle: Option<Bounds<Pixels>>,
+    pub language_label: Option<ShapedLine>,
+    pub language_label_height: Pixels,
     pub fallback_offset: ByteOffset,
     pub selection: Option<Range<usize>>,
     pub caret: Option<usize>,
@@ -721,12 +741,7 @@ impl Element for RowElement {
             )
         };
 
-        let bar_offset = if visual.left_bar.is_some() {
-            visual.left_bar_width
-        } else {
-            0.0
-        };
-        let text_x = bounds.origin.x + px(visual.padding_left + visual.border_width + bar_offset);
+        let text_x = bounds.origin.x + px(text_origin_offset_x(&visual));
         let mut y = bounds.origin.y + px(visual.padding_top + visual.border_width);
         let mut lines = Vec::with_capacity(visual.lines.len());
 
@@ -748,6 +763,26 @@ impl Element for RowElement {
             });
             y += line_height;
         }
+
+        let language_label = visual.language_label.as_ref().map(|label| {
+            let font_size = px(theme.typography.font_size_caption);
+            let run = TextRun {
+                len: label.len(),
+                font: font_for(&theme, true, theme.typography.font_weight_medium, false),
+                color: to_hsla(theme.syntax_code_block_border),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window.text_system().shape_line(
+                SharedString::from(label.clone()),
+                font_size,
+                &[run],
+                None,
+            )
+        });
+        let language_label_height =
+            px(theme.typography.font_size_caption * theme.typography.line_height_ui);
 
         let task_toggle = visual.task_toggle.as_ref().and_then(|toggle| {
             lines.iter().find_map(|line| {
@@ -780,6 +815,8 @@ impl Element for RowElement {
         let rendered = RenderedRow {
             lines,
             task_toggle,
+            language_label,
+            language_label_height,
             fallback_offset,
             selection: decorations.selection,
             caret: decorations.caret,
@@ -895,6 +932,23 @@ impl Element for RowElement {
             );
         }
 
+        // Inactive fenced code blocks show their language at the top-right
+        // corner (`docs/ARCHITECTURE.md` §4.3).
+        if let Some(label) = &rendered.language_label {
+            let right = bounds.origin.x + bounds.size.width
+                - px(visual.padding_right + visual.border_width);
+            let x = (right - label.width()).max(bounds.origin.x + px(visual.border_width));
+            let y = bounds.origin.y + px(visual.padding_top + visual.border_width);
+            let _ = label.paint(
+                point(x, y),
+                rendered.language_label_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+
         // Caret.
         if let Some(caret) = rendered.caret
             && let Some(line) = rendered
@@ -915,6 +969,12 @@ impl Element for RowElement {
 
         // Register IME / keyboard text input for the whole editor.
     }
+}
+
+/// Horizontal offset of shaped text from the row's left edge. Left bars are
+/// already part of `padding_left`, so the bar width is never added twice.
+fn text_origin_offset_x(visual: &RowVisual) -> f32 {
+    visual.padding_left + visual.border_width
 }
 
 fn row_height(visual: &RowVisual) -> f32 {
@@ -1027,7 +1087,8 @@ mod tests {
         assert_eq!(visual.border, Some(theme.syntax_code_block_border));
         assert_eq!(visual.border_width, theme.border_width);
         assert_eq!(visual.radius, theme.radius_control);
-        // Inactive fence hides the fence lines, leaving the code line.
+        // Inactive fence hides the fence lines and shows the language label.
+        assert_eq!(visual.language_label.as_deref(), Some("rust"));
         assert_eq!(visual.lines.len(), 1);
         let code_line = &visual.lines[0];
         assert_eq!(code_line.text, "fn main() { let x = 1; }");
@@ -1049,6 +1110,7 @@ mod tests {
         assert!(projected[0].reveal_syntax);
         let visual = build_block_row_visual(&projected[0], &ast.blocks[0], &theme);
         assert_eq!(visual.lines.len(), 3);
+        assert_eq!(visual.language_label, None);
         assert_eq!(visual.lines[0].text, "```rust");
         assert_eq!(visual.lines[1].text, "fn main() { let x = 1; }");
         assert_eq!(visual.lines[2].text, "```");
@@ -1084,6 +1146,28 @@ mod tests {
     }
 
     #[test]
+    fn active_task_list_keeps_syntax_marker_and_disables_click_toggle() {
+        let theme = theme();
+        let text = "- [ ] todo\n";
+        let caret = text.find("todo").unwrap() + 1;
+        let (ast, projected) = project(text, typort_core::Selection::collapsed(caret));
+        assert!(projected[0].reveal_syntax);
+        let visual = build_block_row_visual(&projected[0], &ast.blocks[0], &theme);
+        assert_eq!(visual.lines[0].text, "- [ ] todo");
+        assert!(
+            visual.task_toggle.is_none(),
+            "active task rows must not hijack clicks as toggles"
+        );
+        let spans = &visual.lines[0].spans;
+        assert!(spans.iter().any(|s| s.color == theme.syntax_marker));
+        assert!(
+            spans.iter().all(|s| {
+                s.color != theme.syntax_task_todo && s.color != theme.syntax_task_done
+            })
+        );
+    }
+
+    #[test]
     fn blockquote_and_hr_use_quote_and_hr_tokens() {
         let theme = theme();
         let text = "> quoted\n\n---\n";
@@ -1099,6 +1183,14 @@ mod tests {
         let hr = build_block_row_visual(&projected[thematic], &ast.blocks[thematic], &theme);
         assert!(hr.hr);
         assert_eq!(hr.hr_color, Some(theme.syntax_hr));
+        assert_eq!(
+            quote.padding_left,
+            theme.spacing.blockquote_padding_x + quote.left_bar_width
+        );
+        assert_eq!(
+            text_origin_offset_x(&quote),
+            theme.border_width + quote.left_bar_width + theme.spacing.blockquote_padding_x
+        );
     }
 
     #[test]
@@ -1150,6 +1242,7 @@ mod tests {
         assert_eq!(runs.len(), 3);
         assert!(runs[0].underline.is_none());
         assert!(runs[1].underline.is_some());
+        assert_eq!(runs[1].underline.unwrap().thickness, px(theme.border_width));
         assert!(runs[2].underline.is_none());
         // A marked range on another line does not underline this line.
         let elsewhere = RowDecorations {
@@ -1158,6 +1251,77 @@ mod tests {
         };
         let plain_runs = build_text_runs(&visual, &elsewhere, &theme);
         assert!(plain_runs.iter().all(|run| run.underline.is_none()));
+    }
+
+    #[test]
+    fn marked_range_on_earlier_line_does_not_underflow() {
+        let theme = theme();
+        let base = TextStyle::from_kind(StyleKind::Plain, &theme);
+        let visual = VisualLine {
+            text: "abcdef".to_owned(),
+            range: 10..16,
+            font_size: theme.typography.font_size_body,
+            line_height: theme.typography.line_height_body,
+            spans: vec![VisualSpan {
+                range: 0..6,
+                color: base.color,
+                weight: base.weight,
+                italic: false,
+                strikethrough: false,
+                underline: false,
+                background: None,
+                mono: true,
+            }],
+        };
+        // Entire marked range sits before this visual line (earlier row).
+        let earlier = RowDecorations {
+            marked: Some(2..5),
+            ..RowDecorations::default()
+        };
+        let runs = build_text_runs(&visual, &earlier, &theme);
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].underline.is_none());
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), 6);
+
+        // Marked range crossing into this line only underlines the overlap.
+        let overlap = RowDecorations {
+            marked: Some(4..12),
+            ..RowDecorations::default()
+        };
+        let runs = build_text_runs(&visual, &overlap, &theme);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].len, 2);
+        assert!(runs[0].underline.is_some());
+        assert!(runs[1].underline.is_none());
+    }
+
+    #[test]
+    fn decoration_thickness_comes_from_theme_border_width() {
+        let theme = theme();
+        let base = TextStyle::from_kind(StyleKind::Plain, &theme);
+        let visual = VisualLine {
+            text: "abc".to_owned(),
+            range: 0..3,
+            font_size: theme.typography.font_size_body,
+            line_height: theme.typography.line_height_body,
+            spans: vec![VisualSpan {
+                range: 0..3,
+                color: base.color,
+                weight: base.weight,
+                italic: false,
+                strikethrough: true,
+                underline: true,
+                background: None,
+                mono: false,
+            }],
+        };
+        let runs = build_text_runs(&visual, &RowDecorations::default(), &theme);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].underline.unwrap().thickness, px(theme.border_width));
+        assert_eq!(
+            runs[0].strikethrough.unwrap().thickness,
+            px(theme.border_width)
+        );
     }
 
     #[test]

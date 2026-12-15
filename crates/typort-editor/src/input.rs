@@ -12,7 +12,7 @@ use gpui::{
     Bounds, ClipboardItem, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window, px,
     size,
 };
-use typort_core::{ByteOffset, Selection, TextBuffer};
+use typort_core::{ByteOffset, EditOp, Selection, TextBuffer};
 
 use crate::view::{EditorState, EditorView};
 
@@ -24,6 +24,18 @@ pub struct ImeState {
     pub marked_range: Option<Range<ByteOffset>>,
     /// Selection reported by the IME inside the marked text (UTF-16).
     pub marked_selection_utf16: Option<Range<usize>>,
+}
+
+/// Pre-composition snapshot captured when an IME composition starts, so the
+/// whole sequence of pre-edit updates commits or cancels as one unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImeComposition {
+    /// Buffer range replaced by the pre-edit text in the original document.
+    pub origin_range: Range<ByteOffset>,
+    /// Original text removed from `origin_range` (restored by undo/cancel).
+    pub removed: String,
+    /// Selection before the composition started (restored by undo/cancel).
+    pub selection_before: Selection,
 }
 
 impl ImeState {
@@ -95,6 +107,29 @@ pub fn marked_text_utf16(state: &EditorState) -> Option<Range<usize>> {
 /// composition is active.
 pub fn replace_text(state: &mut EditorState, range_utf16: Option<Range<usize>>, text: &str) {
     let target = resolve_target_range(state, range_utf16);
+
+    if let Some(comp) = state.ime_composition.take() {
+        if target.start == comp.origin_range.start {
+            let selection_after = Selection::collapsed(target.start + text.len());
+            if text.is_empty() {
+                state.restore_ime_origin(comp);
+                return;
+            }
+            let before = EditOp::replace(
+                comp.origin_range.start..comp.origin_range.start + text.len(),
+                comp.removed.clone(),
+            );
+            let after = EditOp::replace(comp.origin_range.clone(), text);
+            state.ime.clear();
+            state.replace_with_selection_untracked(target, text, selection_after);
+            state.record_composition(before, after, comp.selection_before, selection_after);
+            return;
+        }
+        // Composition ended on another range: keep its text as its own undo
+        // step, then apply this replacement normally.
+        state.record_ime_composition(comp);
+    }
+
     let caret = target.start + text.len();
     state.ime.clear();
     state.replace_with_selection(target, text, Selection::collapsed(caret));
@@ -109,6 +144,17 @@ pub fn replace_and_mark_text(
     new_selected_range_utf16: Option<Range<usize>>,
 ) {
     let target = resolve_target_range(state, range_utf16);
+
+    if new_text.is_empty() {
+        if let Some(comp) = state.ime_composition.take() {
+            state.restore_ime_origin(comp);
+        } else {
+            state.ime.clear();
+            state.replace_with_selection(target.clone(), "", Selection::collapsed(target.start));
+        }
+        return;
+    }
+
     let inserted = target.start..target.start + new_text.len();
     let selection_after = match new_selected_range_utf16.as_ref() {
         Some(selected) => {
@@ -121,18 +167,22 @@ pub fn replace_and_mark_text(
         }
         None => Selection::collapsed(target.start + new_text.len()),
     };
-    if new_text.is_empty() {
-        state.ime.clear();
-    } else {
-        state.ime.marked_range = Some(inserted);
-        state.ime.marked_selection_utf16 = new_selected_range_utf16;
+    if state.ime_composition.is_none() {
+        let removed = state.text()[target.clone()].to_owned();
+        state.ime_composition = Some(ImeComposition {
+            origin_range: target.clone(),
+            removed,
+            selection_before: state.selection(),
+        });
     }
-    state.replace_with_selection(target, new_text, selection_after);
+    state.ime.marked_range = Some(inserted);
+    state.ime.marked_selection_utf16 = new_selected_range_utf16;
+    state.replace_with_selection_untracked(target, new_text, selection_after);
 }
 
 /// Finish an IME composition without changing the buffer text.
 pub fn unmark_text(state: &mut EditorState) {
-    state.ime.clear();
+    state.settle_ime();
 }
 
 fn resolve_target_range(
@@ -346,5 +396,96 @@ mod tests {
         let selection = selected_text_utf16(&state);
         assert_eq!(selection.range, 1..4);
         assert!(selection.reversed);
+    }
+
+    #[test]
+    fn multi_step_preedit_commits_as_single_undo_step() {
+        let mut state = EditorState::new("你好");
+        state.set_selection(Selection::collapsed(state.buffer().len_bytes()));
+
+        replace_and_mark_text(&mut state, None, "shi", None);
+        replace_and_mark_text(&mut state, None, "shijie", None);
+        assert_eq!(state.text(), "你好shijie");
+        assert_eq!(
+            state.buffer().undo_len(),
+            0,
+            "preedit must not pollute undo"
+        );
+
+        replace_text(&mut state, None, "世界");
+        assert_eq!(state.text(), "你好世界");
+        assert_eq!(state.buffer().undo_len(), 1);
+        assert!(!state.ime().is_marked());
+
+        assert!(state.undo());
+        assert_eq!(state.text(), "你好");
+        assert_eq!(state.selection(), Selection::collapsed("你好".len()));
+        assert!(state.redo());
+        assert_eq!(state.text(), "你好世界");
+    }
+
+    #[test]
+    fn empty_preedit_cancel_adds_no_undo_step() {
+        let mut state = EditorState::new("你好");
+        state.set_selection(Selection::collapsed(state.buffer().len_bytes()));
+
+        replace_and_mark_text(&mut state, None, "shi", None);
+        assert_eq!(state.text(), "你好shi");
+        replace_and_mark_text(&mut state, None, "", None);
+        assert_eq!(state.text(), "你好");
+        assert_eq!(state.selection(), Selection::collapsed("你好".len()));
+        assert_eq!(state.buffer().undo_len(), 0);
+        assert!(!state.ime().is_marked());
+
+        // Empty commit via replace_text is also a cancellation.
+        replace_and_mark_text(&mut state, None, "shi", None);
+        replace_text(&mut state, None, "");
+        assert_eq!(state.text(), "你好");
+        assert_eq!(state.buffer().undo_len(), 0);
+        assert!(!state.ime().is_marked());
+    }
+
+    #[test]
+    fn preedit_over_selection_cancel_restores_original_selection() {
+        let mut state = EditorState::new("abcdef");
+        state.set_selection(Selection { anchor: 1, head: 4 });
+        replace_and_mark_text(&mut state, None, "shi", None);
+        assert_eq!(state.text(), "ashief");
+        replace_and_mark_text(&mut state, None, "", None);
+        assert_eq!(state.text(), "abcdef");
+        assert_eq!(state.selection(), Selection { anchor: 1, head: 4 });
+        assert_eq!(state.buffer().undo_len(), 0);
+    }
+
+    #[test]
+    fn unmark_commits_retained_preedit_as_one_undo_step() {
+        let mut state = EditorState::new("你好");
+        state.set_selection(Selection::collapsed(state.buffer().len_bytes()));
+        replace_and_mark_text(&mut state, None, "zhong", None);
+        unmark_text(&mut state);
+        assert_eq!(state.text(), "你好zhong");
+        assert_eq!(state.buffer().undo_len(), 1);
+        assert!(!state.ime().is_marked());
+        assert!(state.undo());
+        assert_eq!(state.text(), "你好");
+    }
+
+    #[test]
+    fn moving_selection_clears_ime_mark_and_next_replace_uses_caret() {
+        let mut state = EditorState::new("hello");
+        state.set_selection(Selection::collapsed(5));
+        replace_and_mark_text(&mut state, None, "shi", None);
+        assert_eq!(state.text(), "helloshi");
+        assert_eq!(state.ime().marked_range, Some(5..8));
+
+        // Caret leaves the composition: mark must be dropped and the pre-edit
+        // text retained as one undoable step.
+        state.set_selection(Selection::collapsed(0));
+        assert!(!state.ime().is_marked());
+        assert_eq!(state.ime().marked_range, None);
+
+        replace_text(&mut state, None, "X");
+        assert_eq!(state.text(), "Xhelloshi");
+        assert_eq!(state.selection(), Selection::collapsed(1));
     }
 }

@@ -13,9 +13,9 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
-    FocusHandle, GlobalElementId, InspectorElementId, LayoutId, ListAlignment, ListOffset,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    Subscription, Window, div, list, point, px, size,
+    FocusHandle, Focusable, GlobalElementId, InspectorElementId, LayoutId, ListAlignment,
+    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Render, Subscription, Window, div, list, point, px, size,
 };
 use typort_core::{
     BlockKind, ByteOffset, DocumentAst, EditOp, InlineKind, InlineSpan, ProjectedBlock, Selection,
@@ -31,7 +31,7 @@ use crate::actions::{
 use crate::block_render::{
     LayoutCache, RowDecorations, RowElement, RowGeometry, RowKind, RowVisual, to_hsla, to_rgba,
 };
-use crate::input::ImeState;
+use crate::input::{ImeComposition, ImeState};
 use crate::source_render::build_source_row_visual;
 
 /// Rendering mode of the editor canvas.
@@ -95,6 +95,7 @@ pub struct EditorState {
     focused: bool,
     projected: Vec<ProjectedBlock>,
     pub(crate) ime: ImeState,
+    pub(crate) ime_composition: Option<ImeComposition>,
     scroll_anchor: ScrollAnchor,
 }
 
@@ -112,6 +113,7 @@ impl EditorState {
             focused: true,
             projected: Vec::new(),
             ime: ImeState::default(),
+            ime_composition: None,
             scroll_anchor: ScrollAnchor::default(),
         };
         state.refresh();
@@ -178,8 +180,62 @@ impl EditorState {
     }
 
     pub fn set_selection(&mut self, selection: Selection) {
+        self.settle_ime();
         self.buffer.set_selection(selection);
         self.reproject();
+    }
+
+    /// End an active IME composition, keeping its pre-edit text in the buffer
+    /// as a single undoable edit, then drop IME bookkeeping.
+    pub(crate) fn settle_ime(&mut self) {
+        let Some(comp) = self.ime_composition.take() else {
+            self.ime.clear();
+            return;
+        };
+        let Some(marked) = self.ime.marked_range.clone() else {
+            self.ime.clear();
+            return;
+        };
+        let preedit = self.text.get(marked.clone()).unwrap_or("").to_owned();
+        let before = EditOp::replace(marked, comp.removed.clone());
+        let after = EditOp::replace(comp.origin_range.clone(), preedit);
+        let selection_after = self.buffer.selection();
+        self.buffer
+            .record_composition(before, after, comp.selection_before, selection_after);
+        self.ime.clear();
+    }
+
+    /// Record a retained pre-edit composition as one undoable transaction.
+    pub(crate) fn record_ime_composition(&mut self, comp: ImeComposition) {
+        let Some(marked) = self.ime.marked_range.clone() else {
+            return;
+        };
+        let preedit = self.text.get(marked.clone()).unwrap_or("").to_owned();
+        let before = EditOp::replace(marked, comp.removed.clone());
+        let after = EditOp::replace(comp.origin_range, preedit);
+        let selection_after = self.buffer.selection();
+        self.buffer
+            .record_composition(before, after, comp.selection_before, selection_after);
+    }
+
+    /// Record a completed IME composition as one undoable transaction.
+    pub(crate) fn record_composition(
+        &mut self,
+        before: EditOp,
+        after: EditOp,
+        selection_before: Selection,
+        selection_after: Selection,
+    ) {
+        self.buffer
+            .record_composition(before, after, selection_before, selection_after);
+    }
+
+    /// Cancel an active IME composition: restore the pre-composition text and
+    /// selection without touching the undo history.
+    pub(crate) fn restore_ime_origin(&mut self, comp: ImeComposition) {
+        let target = self.ime.marked_range.clone().unwrap_or(comp.origin_range);
+        self.ime.clear();
+        self.replace_with_selection_untracked(target, &comp.removed, comp.selection_before);
     }
 
     fn projection_selection(&self) -> Selection {
@@ -222,12 +278,27 @@ impl EditorState {
         self.refresh();
     }
 
+    /// Apply a transient edit (IME pre-edit) without touching the undo
+    /// history, then restore `selection_after`.
+    pub(crate) fn replace_with_selection_untracked(
+        &mut self,
+        range: Range<ByteOffset>,
+        inserted: &str,
+        selection_after: Selection,
+    ) {
+        let _ = self
+            .buffer
+            .apply_untracked_edit(EditOp::replace(range, inserted));
+        self.buffer.set_selection(selection_after);
+        self.refresh();
+    }
+
     // ---- Editing ---------------------------------------------------------
 
     pub fn insert_text(&mut self, text: &str) {
+        self.settle_ime();
         let range = self.selection().range();
         let caret = range.start + text.len();
-        self.ime.clear();
         self.replace_with_selection(range, text, Selection::collapsed(caret));
     }
 
@@ -236,11 +307,11 @@ impl EditorState {
     }
 
     pub fn backspace(&mut self) {
+        self.settle_ime();
         let selection = self.selection();
         if !selection.is_collapsed() {
             let range = selection.range();
             let start = range.start;
-            self.ime.clear();
             self.replace_with_selection(range, "", Selection::collapsed(start));
             return;
         }
@@ -249,16 +320,15 @@ impl EditorState {
             return;
         }
         let prev = prev_boundary(&self.text, head);
-        self.ime.clear();
         self.replace_with_selection(prev..head, "", Selection::collapsed(prev));
     }
 
     pub fn delete_forward(&mut self) {
+        self.settle_ime();
         let selection = self.selection();
         if !selection.is_collapsed() {
             let range = selection.range();
             let start = range.start;
-            self.ime.clear();
             self.replace_with_selection(range, "", Selection::collapsed(start));
             return;
         }
@@ -267,11 +337,14 @@ impl EditorState {
             return;
         }
         let next = next_boundary(&self.text, head);
-        self.ime.clear();
         self.replace_with_selection(head..next, "", Selection::collapsed(head));
     }
 
     pub fn undo(&mut self) -> bool {
+        if let Some(comp) = self.ime_composition.take() {
+            self.restore_ime_origin(comp);
+            return true;
+        }
         if self.buffer.undo().is_some() {
             self.ime.clear();
             self.refresh();
@@ -282,8 +355,12 @@ impl EditorState {
     }
 
     pub fn redo(&mut self) -> bool {
-        if self.buffer.redo().is_some() {
+        if let Some(comp) = self.ime_composition.take() {
+            self.restore_ime_origin(comp);
+        } else {
             self.ime.clear();
+        }
+        if self.buffer.redo().is_some() {
             self.refresh();
             true
         } else {
@@ -423,7 +500,7 @@ impl EditorState {
             head: map(selection.head),
         };
         let inner = self.text[span.content_range.clone()].to_owned();
-        self.ime.clear();
+        self.settle_ime();
         self.replace_with_selection(span.range.clone(), &inner, new_selection);
     }
 
@@ -443,28 +520,29 @@ impl EditorState {
         }
         let sel_range = selection.range();
         let marker = wrap.marker();
+        let mlen = marker.len();
 
-        if selection.is_collapsed() {
+        if selection.is_collapsed() && mlen > 0 {
             let head = selection.head;
-            let mlen = marker.len();
-            if head >= mlen
-                && head + mlen <= self.text.len()
-                && &self.text[head - mlen..head] == marker
-                && &self.text[head..head + mlen] == marker
-            {
-                let italic_ambiguity = wrap == InlineWrap::Italic
-                    && ((head >= 2 && &self.text[head - 2..head] == "**")
-                        || (head + 2 <= self.text.len() && &self.text[head..head + 2] == "**"));
-                if !italic_ambiguity {
-                    let new_head = head - mlen;
-                    self.ime.clear();
-                    self.replace_with_selection(
-                        head - mlen..head + mlen,
-                        "",
-                        Selection::collapsed(new_head),
-                    );
-                    return;
+            let should_unwrap = match (self.text.get(..head), self.text.get(head..)) {
+                (Some(before), Some(after)) => {
+                    let pair =
+                        head >= mlen && before.ends_with(marker) && after.starts_with(marker);
+                    let italic_ambiguity = wrap == InlineWrap::Italic
+                        && (before.ends_with("**") || after.starts_with("**"));
+                    pair && !italic_ambiguity
                 }
+                _ => false,
+            };
+            if should_unwrap {
+                let new_head = head - mlen;
+                self.settle_ime();
+                self.replace_with_selection(
+                    head - mlen..head + mlen,
+                    "",
+                    Selection::collapsed(new_head),
+                );
+                return;
             }
         }
 
@@ -479,7 +557,7 @@ impl EditorState {
                 head: start + selected.len(),
             }
         };
-        self.ime.clear();
+        self.settle_ime();
         self.replace_with_selection(sel_range, &inserted, new_selection);
     }
 
@@ -495,7 +573,7 @@ impl EditorState {
         let inserted = format!("[{label}]({url})");
         let url_start = range.start + 1 + label.len() + 2;
         let url_end = url_start + url.len();
-        self.ime.clear();
+        self.settle_ime();
         self.replace_with_selection(
             range,
             &inserted,
@@ -549,7 +627,7 @@ impl EditorState {
             anchor: map(selection.anchor),
             head: map(selection.head),
         };
-        self.ime.clear();
+        self.settle_ime();
         self.replace_with_selection(replace_range, &marker, new_selection);
     }
 
@@ -579,7 +657,7 @@ impl EditorState {
             anchor: map(selection.anchor),
             head: map(selection.head),
         };
-        self.ime.clear();
+        self.settle_ime();
         self.replace_with_selection(marker, "", new_selection);
     }
 
@@ -613,7 +691,7 @@ impl EditorState {
             "x"
         };
         let selection = self.buffer.selection();
-        self.ime.clear();
+        self.settle_ime();
         self.replace_with_selection(idx..idx + 1, replacement, selection);
         true
     }
@@ -726,6 +804,12 @@ impl EditorView {
         &mut self.state
     }
 
+    /// Focus handle used to focus the canvas and activate `EDITOR_CONTEXT`
+    /// keybindings from host views (`typort-app`).
+    pub fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+
     pub fn theme(&self) -> &ThemeTokens {
         &self.theme
     }
@@ -738,7 +822,6 @@ impl EditorView {
 
     pub(crate) fn after_edit(&mut self, cx: &mut Context<Self>) {
         self.sync_lists();
-        self.layout_cache.clear();
         cx.notify();
     }
 
@@ -974,52 +1057,62 @@ impl EditorView {
     }
 
     pub(crate) fn caret_bounds_for_offset(&self, offset: ByteOffset) -> Option<Bounds<Pixels>> {
+        let mode = self.state.mode();
         self.layout_cache.with_rows(|rows| {
+            let mut best: Option<(u64, Bounds<Pixels>)> = None;
             for row in rows.values() {
-                match row.kind {
-                    RowKind::LiveBlock(index) => {
-                        let Some(projected) = self.state.projected().get(index) else {
-                            continue;
-                        };
-                        if offset < projected.block_range.start
-                            || offset > projected.block_range.end
-                        {
-                            continue;
-                        }
-                        let display = projected.offset_map.buffer_to_display(offset);
-                        if let Some(line) = line_for_display(row, display) {
-                            let local = display
-                                .saturating_sub(line.display_range.start)
-                                .min(line.display_range.len());
-                            let x = line.origin.x + line.shaped.x_for_index(local);
-                            return Some(Bounds::new(
-                                point(x, line.origin.y),
-                                size(px(1.0), line.line_height),
-                            ));
-                        }
-                        return Some(Bounds::new(
-                            row.bounds.origin,
-                            size(px(1.0), px(self.theme.typography.font_size_body)),
-                        ));
-                    }
-                    RowKind::SourceLine(line_index) => {
-                        let lr = self.state.buffer().line_range(line_index);
-                        if offset < lr.start || offset > lr.end {
-                            continue;
-                        }
-                        if let Some(line) = row.lines.first() {
-                            let local = (offset - lr.start).min(line.display_range.len());
-                            let x = line.origin.x + line.shaped.x_for_index(local);
-                            return Some(Bounds::new(
-                                point(x, line.origin.y),
-                                size(px(1.0), line.line_height),
-                            ));
-                        }
-                    }
+                let is_live = matches!(row.kind, RowKind::LiveBlock(_));
+                if (mode == ViewMode::Live) != is_live {
+                    continue;
+                }
+                let Some(bounds) = self.caret_bounds_in_row(row, offset) else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|(stamp, _)| row.stamp > *stamp) {
+                    best = Some((row.stamp, bounds));
                 }
             }
-            None
+            best.map(|(_, bounds)| bounds)
         })
+    }
+
+    fn caret_bounds_in_row(&self, row: &RowGeometry, offset: ByteOffset) -> Option<Bounds<Pixels>> {
+        match row.kind {
+            RowKind::LiveBlock(index) => {
+                let projected = self.state.projected().get(index)?;
+                if offset < projected.block_range.start || offset > projected.block_range.end {
+                    return None;
+                }
+                let display = projected.offset_map.buffer_to_display(offset);
+                if let Some(line) = line_for_display(row, display) {
+                    let local = display
+                        .saturating_sub(line.display_range.start)
+                        .min(line.display_range.len());
+                    let x = line.origin.x + line.shaped.x_for_index(local);
+                    return Some(Bounds::new(
+                        point(x, line.origin.y),
+                        size(px(1.0), line.line_height),
+                    ));
+                }
+                Some(Bounds::new(
+                    row.bounds.origin,
+                    size(px(1.0), px(self.theme.typography.font_size_body)),
+                ))
+            }
+            RowKind::SourceLine(line_index) => {
+                let lr = self.state.buffer().line_range(line_index);
+                if offset < lr.start || offset > lr.end {
+                    return None;
+                }
+                let line = row.lines.first()?;
+                let local = (offset - lr.start).min(line.display_range.len());
+                let x = line.origin.x + line.shaped.x_for_index(local);
+                Some(Bounds::new(
+                    point(x, line.origin.y),
+                    size(px(1.0), line.line_height),
+                ))
+            }
+        }
     }
 
     // ---- Action handlers -------------------------------------------------
@@ -1258,6 +1351,12 @@ impl EditorView {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
         self.selecting = false;
+    }
+}
+
+impl Focusable for EditorView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
     }
 }
 

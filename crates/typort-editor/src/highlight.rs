@@ -5,7 +5,7 @@
 //! [`OnceLock`] and cached per `(language, code)` snippet so scrolling and
 //! re-renders never parse or load the default syntax dump again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -37,18 +37,60 @@ pub struct HighlightSpan {
 }
 
 type CacheKey = (String, String);
-type HighlightCache = Mutex<HashMap<CacheKey, Arc<Vec<HighlightSpan>>>>;
+
+/// Upper bound on cached highlight entries so a long editing session cannot
+/// retain every intermediate code-block snapshot (`docs/ARCHITECTURE.md` §1.3).
+pub const HIGHLIGHT_CACHE_CAPACITY: usize = 256;
+
+struct HighlightCache {
+    capacity: usize,
+    entries: HashMap<CacheKey, Arc<Vec<HighlightSpan>>>,
+    order: VecDeque<CacheKey>,
+}
+
+impl HighlightCache {
+    fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            entries: HashMap::with_capacity(capacity.min(64)),
+            order: VecDeque::with_capacity(capacity.min(64)),
+        }
+    }
+
+    fn get(&self, key: &CacheKey) -> Option<Arc<Vec<HighlightSpan>>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: CacheKey, spans: Arc<Vec<HighlightSpan>>) {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= self.capacity {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(key, spans);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
-static HIGHLIGHT_CACHE: OnceLock<HighlightCache> = OnceLock::new();
+static HIGHLIGHT_CACHE: OnceLock<Mutex<HighlightCache>> = OnceLock::new();
 
 /// The lazily loaded default syntax definitions (`default-fancy`, pure Rust).
 pub fn syntax_set() -> &'static SyntaxSet {
     SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
-fn cache() -> &'static HighlightCache {
-    HIGHLIGHT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn cache() -> &'static Mutex<HighlightCache> {
+    HIGHLIGHT_CACHE.get_or_init(|| Mutex::new(HighlightCache::new(HIGHLIGHT_CACHE_CAPACITY)))
 }
 
 /// Highlight `code` as `language` and return cached runs relative to the
@@ -57,6 +99,17 @@ fn cache() -> &'static HighlightCache {
 /// Unknown or missing languages (and plain text) return an empty run list, so
 /// the renderer paints the whole block with the theme's default code color.
 pub fn highlight_code(code: &str, language: Option<&str>) -> Arc<Vec<HighlightSpan>> {
+    let mut cache = cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    highlight_code_with_cache(&mut cache, code, language)
+}
+
+fn highlight_code_with_cache(
+    cache: &mut HighlightCache,
+    code: &str,
+    language: Option<&str>,
+) -> Arc<Vec<HighlightSpan>> {
     if code.is_empty() {
         return Arc::new(Vec::new());
     }
@@ -65,11 +118,7 @@ pub fn highlight_code(code: &str, language: Option<&str>) -> Arc<Vec<HighlightSp
         return Arc::new(Vec::new());
     }
     let key = (lang.clone(), code.to_owned());
-    if let Some(hit) = cache()
-        .lock()
-        .ok()
-        .and_then(|cache| cache.get(&key).cloned())
-    {
+    if let Some(hit) = cache.get(&key) {
         return hit;
     }
 
@@ -82,9 +131,7 @@ pub fn highlight_code(code: &str, language: Option<&str>) -> Arc<Vec<HighlightSp
         None => Vec::new(),
     };
     let spans = Arc::new(spans);
-    if let Ok(mut cache) = cache().lock() {
-        cache.insert(key, spans.clone());
-    }
+    cache.insert(key, spans.clone());
     spans
 }
 
@@ -247,5 +294,53 @@ mod tests {
         assert!(!comments.is_empty());
         let total: usize = comments.iter().map(|s| s.range.end - s.range.start).sum();
         assert!(total >= "/* a\n b */".len(), "comment spans: {comments:?}");
+    }
+
+    #[test]
+    fn cache_evicts_oldest_entry_at_capacity_limit() {
+        let mut cache = HighlightCache::new(2);
+        let key = |code: &str| ("rust".to_owned(), code.to_owned());
+        let a = "fn a() {}\n";
+        let b = "fn b() {}\n";
+        let c = "fn c() {}\n";
+        let d = "fn d() {}\n";
+
+        let _ = highlight_code_with_cache(&mut cache, a, Some("rust"));
+        let first_b = highlight_code_with_cache(&mut cache, b, Some("rust"));
+        assert_eq!(cache.len(), 2);
+
+        // Cache hits reuse the same allocation and do not evict entries.
+        let hit_b = highlight_code_with_cache(&mut cache, b, Some("rust"));
+        assert!(Arc::ptr_eq(&first_b, &hit_b));
+        assert_eq!(cache.len(), 2);
+
+        // A third distinct snippet evicts the oldest (a) and stays bounded.
+        let _ = highlight_code_with_cache(&mut cache, c, Some("rust"));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&key(a)).is_none());
+        assert!(cache.get(&key(b)).is_some());
+        assert!(cache.get(&key(c)).is_some());
+
+        // Inserting past capacity again evicts the next oldest (b).
+        let cached_c = cache.get(&key(c)).unwrap();
+        let _ = highlight_code_with_cache(&mut cache, d, Some("rust"));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&key(b)).is_none());
+        assert!(cache.get(&key(c)).is_some());
+        assert!(cache.get(&key(d)).is_some());
+        assert!(Arc::ptr_eq(
+            &cached_c,
+            &highlight_code_with_cache(&mut cache, c, Some("rust"))
+        ));
+    }
+
+    #[test]
+    fn global_cache_uses_bounded_capacity() {
+        let cache = cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(cache.capacity, HIGHLIGHT_CACHE_CAPACITY);
+        assert!(cache.len() <= HIGHLIGHT_CACHE_CAPACITY);
+        assert!((64..=512).contains(&HIGHLIGHT_CACHE_CAPACITY));
     }
 }
