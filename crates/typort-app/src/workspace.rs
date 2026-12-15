@@ -26,6 +26,11 @@ use crate::{FileNew, FileOpen, FileSave, FileSaveAs, ToggleTheme};
 /// Application name used in OS window titles and menus.
 pub const APP_NAME: &str = "Typort";
 
+/// Key context for shell-level shortcuts that must keep working while chrome
+/// controls (status bar buttons, titlebar chip) temporarily own focus. The
+/// editor canvas nests its own `TyportEditor` context inside this one.
+pub const WORKSPACE_CONTEXT: &str = "TyportWorkspace";
+
 /// File name shown before the document is bound to a path.
 pub const DEFAULT_FILE_NAME: &str = "Untitled.md";
 
@@ -144,9 +149,12 @@ impl WorkspaceState {
         self.error = None;
     }
 
-    /// Resets to a blank untitled document (File → New).
+    /// Resets to a blank untitled document (File → New) while keeping the
+    /// active light/dark theme.
     pub fn reset_untitled(&mut self) {
+        let theme_mode = self.theme_mode;
         *self = Self::new_untitled();
+        self.theme_mode = theme_mode;
     }
 
     /// Updates the canvas view mode (driven by `EditorEvent::ModeChanged`).
@@ -196,6 +204,36 @@ pub fn display_name_or_default(path: Option<&Path>) -> String {
         .unwrap_or_else(|| DEFAULT_FILE_NAME.to_owned())
 }
 
+/// Pure effect of one `EditorEvent::Changed` notification on dirty/autosave
+/// state. Kept free of GPUI so IME pre-edit and debounce semantics are unit
+/// tested directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditSignal {
+    /// Buffer content changed: mark dirty and update the window title.
+    pub mark_dirty: bool,
+    /// Drop any pending autosave (IME pre-edit must never reach disk).
+    pub cancel_autosave: bool,
+    /// (Re)arm the 1.5s debounce timer.
+    pub schedule_autosave: bool,
+}
+
+/// Classifies a `Changed` event from the editor.
+///
+/// * `version_changed` — the buffer revision moved (edit, undo/redo, IME
+///   pre-edit update).
+/// * `was_marked` / `is_marked` — IME composition state before/after the
+///   event. While marked text is active, no autosave may run; when a
+///   composition commits or is unmarked (even if the buffer revision did not
+///   change, since unmark only finalizes the pre-edit), autosave is re-armed.
+pub fn edit_signal(version_changed: bool, was_marked: bool, is_marked: bool) -> EditSignal {
+    let ime_ended = was_marked && !is_marked;
+    EditSignal {
+        mark_dirty: version_changed,
+        cancel_autosave: is_marked,
+        schedule_autosave: !is_marked && (version_changed || ime_ended),
+    }
+}
+
 /// GPUI view hosting the editor canvas, titlebar and status bar.
 pub struct WorkspaceView {
     state: WorkspaceState,
@@ -203,6 +241,7 @@ pub struct WorkspaceView {
     theme: ThemeTokens,
     stats: StatsSummary,
     last_version: u64,
+    ime_marked: bool,
     autosave_timer: AutoSaveTimer,
     autosave_generation: u64,
     editor_subscription: Subscription,
@@ -236,6 +275,7 @@ impl WorkspaceView {
             });
         let stats = Self::stats_for(&editor, cx);
         let last_version = editor.read(cx).state().buffer().version();
+        let ime_marked = editor.read(cx).state().ime().is_marked();
 
         let root_focus = cx.focus_handle();
         let mode_chip_focus = cx.focus_handle();
@@ -251,6 +291,7 @@ impl WorkspaceView {
             theme,
             stats,
             last_version,
+            ime_marked,
             autosave_timer: AutoSaveTimer::new(),
             autosave_generation: 0,
             editor_subscription,
@@ -319,13 +360,25 @@ impl WorkspaceView {
         match *event {
             EditorEvent::Changed => {
                 let stats = Self::stats_for(&self.editor, cx);
-                let version = self.editor.read(cx).state().buffer().version();
+                let (version, ime_marked) = {
+                    let state = self.editor.read(cx).state();
+                    (state.buffer().version(), state.ime().is_marked())
+                };
+                let version_changed = version != self.last_version;
+                let signal = edit_signal(version_changed, self.ime_marked, ime_marked);
                 self.stats = stats;
-                if version != self.last_version {
+                self.ime_marked = ime_marked;
+                if signal.mark_dirty {
                     self.last_version = version;
                     self.state.mark_changed();
-                    self.schedule_autosave(window, cx);
                     self.sync_window_title(window);
+                }
+                if signal.cancel_autosave {
+                    // IME pre-edit text is transient: never let a pending
+                    // autosave write uncommitted composition to disk.
+                    self.cancel_autosave();
+                } else if signal.schedule_autosave {
+                    self.schedule_autosave(window, cx);
                 }
                 cx.notify();
             }
@@ -345,24 +398,54 @@ impl WorkspaceView {
         self.autosave_generation = self.autosave_generation.wrapping_add(1);
         let generation = self.autosave_generation;
         cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(file_ops::AUTOSAVE_DELAY)
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.autosave_generation != generation {
+            loop {
+                // Recompute the remaining delay on every wake-up: a timer that
+                // wakes a few microseconds early must sleep the remainder
+                // rather than consume the generation and drop the save.
+                let remaining = this
+                    .update(cx, |this, _| {
+                        if this.autosave_generation != generation {
+                            return None;
+                        }
+                        this.autosave_timer.remaining(Instant::now())
+                    })
+                    .ok()
+                    .flatten();
+                let Some(remaining) = remaining else {
+                    return;
+                };
+                if !remaining.is_zero() {
+                    cx.background_executor().timer(remaining).await;
+                    continue;
+                }
+                let finished = this
+                    .update_in(cx, |this, window, cx| {
+                        if this.autosave_generation != generation {
+                            return true;
+                        }
+                        if !this.autosave_timer.take_if_due(Instant::now()) {
+                            return false;
+                        }
+                        this.autosave_now(window, cx);
+                        true
+                    })
+                    .unwrap_or(true);
+                if finished {
                     return;
                 }
-                if !this.autosave_timer.take_if_due(Instant::now()) {
-                    return;
-                }
-                this.autosave_now(window, cx);
-            });
+            }
         })
         .detach();
     }
 
     fn autosave_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.state.should_autosave() {
+            return;
+        }
+        if self.editor.read(cx).state().ime().is_marked() {
+            // Guard against any stray timer firing mid-composition; unmark /
+            // commit emits `Changed` which re-arms autosave.
+            self.autosave_timer.cancel();
             return;
         }
         let Some(path) = self.state.path().map(Path::to_path_buf) else {
@@ -393,6 +476,7 @@ impl WorkspaceView {
         self.install_editor(editor, window, cx);
         self.stats = Self::stats_for(&self.editor, cx);
         self.last_version = self.editor.read(cx).state().buffer().version();
+        self.ime_marked = self.editor.read(cx).state().ime().is_marked();
         self.state.set_loaded(path, document.line_ending);
         self.cancel_autosave();
         self.focus_editor(window, cx);
@@ -406,6 +490,7 @@ impl WorkspaceView {
         self.install_editor(editor, window, cx);
         self.stats = StatsSummary::default();
         self.last_version = self.editor.read(cx).state().buffer().version();
+        self.ime_marked = self.editor.read(cx).state().ime().is_marked();
         self.state.reset_untitled();
         self.cancel_autosave();
         self.focus_editor(window, cx);
@@ -502,6 +587,15 @@ impl WorkspaceView {
         self.toggle_theme(cx);
     }
 
+    fn on_toggle_source_mode_action(
+        &mut self,
+        _: &ToggleSourceMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_source_mode(window, cx);
+    }
+
     fn on_mode_chip_clicked(
         &mut self,
         _: &ClickEvent,
@@ -525,19 +619,21 @@ impl WorkspaceView {
     fn on_toggle_theme_clicked(
         &mut self,
         _: &ClickEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.toggle_theme(cx);
+        self.focus_editor(window, cx);
     }
 
     fn on_toggle_stats_clicked(
         &mut self,
         _: &ClickEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.state.toggle_stats_open();
+        self.focus_editor(window, cx);
         cx.notify();
     }
 }
@@ -603,7 +699,7 @@ impl Render for WorkspaceView {
         let mut root = div()
             .id("typort-workspace")
             .track_focus(&root_focus)
-            .key_context("TyportWorkspace")
+            .key_context(WORKSPACE_CONTEXT)
             .relative()
             .flex()
             .flex_col()
@@ -616,6 +712,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_file_save))
             .on_action(cx.listener(Self::on_file_save_as))
             .on_action(cx.listener(Self::on_toggle_theme_action))
+            .on_action(cx.listener(Self::on_toggle_source_mode_action))
             .child(titlebar)
             .child(
                 div()
@@ -737,15 +834,107 @@ mod tests {
     }
 
     #[test]
-    fn reset_untitled_discards_path_mode_theme_error_and_dirt() {
+    fn reset_untitled_discards_path_mode_error_and_dirt_but_keeps_theme() {
         let mut state = WorkspaceState::from_loaded(PathBuf::from("a.md"), LineEnding::CrLf);
         state.mark_changed();
         state.set_mode(ViewMode::Source);
         state.toggle_theme();
+        assert_eq!(state.theme_mode(), ThemeMode::Dark);
         state.toggle_stats_open();
         state.set_error("fail");
         state.reset_untitled();
+        let mut expected = WorkspaceState::new_untitled();
+        expected.toggle_theme();
+        assert_eq!(state, expected);
+        assert_eq!(state.theme_mode(), ThemeMode::Dark);
+        assert_eq!(state.display_name(), "Untitled.md");
+        assert_eq!(state.path(), None);
+        assert_eq!(state.line_ending(), LineEnding::Lf);
+        assert!(!state.is_dirty());
+        assert!(!state.is_source_mode());
+        assert!(!state.stats_open());
+        assert_eq!(state.error(), None);
+        assert_eq!(state.window_title(), "Typort — Untitled.md");
+    }
+
+    #[test]
+    fn reset_untitled_keeps_light_theme_when_light_is_active() {
+        let mut state = WorkspaceState::from_loaded(PathBuf::from("a.md"), LineEnding::CrLf);
+        state.mark_changed();
+        state.reset_untitled();
+        assert_eq!(state.theme_mode(), ThemeMode::Light);
         assert_eq!(state, WorkspaceState::new_untitled());
+    }
+
+    #[test]
+    fn ime_preedit_marks_dirty_but_cancels_autosave() {
+        // During composition the buffer revision moves on each pre-edit
+        // update; dirty must be tracked, disk autosave must not run.
+        let start = edit_signal(true, false, true);
+        assert_eq!(
+            start,
+            EditSignal {
+                mark_dirty: true,
+                cancel_autosave: true,
+                schedule_autosave: false,
+            }
+        );
+        let update = edit_signal(true, true, true);
+        assert_eq!(
+            update,
+            EditSignal {
+                mark_dirty: true,
+                cancel_autosave: true,
+                schedule_autosave: false,
+            }
+        );
+    }
+
+    #[test]
+    fn ime_commit_and_unmark_rearm_autosave() {
+        // Commit: revision moved and composition ended.
+        let commit = edit_signal(true, true, false);
+        assert_eq!(
+            commit,
+            EditSignal {
+                mark_dirty: true,
+                cancel_autosave: false,
+                schedule_autosave: true,
+            }
+        );
+        // Unmark: buffer revision unchanged, but composition ended and the
+        // retained pre-edit text still needs to be persisted.
+        let unmark = edit_signal(false, true, false);
+        assert_eq!(
+            unmark,
+            EditSignal {
+                mark_dirty: false,
+                cancel_autosave: false,
+                schedule_autosave: true,
+            }
+        );
+    }
+
+    #[test]
+    fn selection_change_does_not_touch_dirty_or_autosave() {
+        let selection = edit_signal(false, false, false);
+        assert_eq!(
+            selection,
+            EditSignal {
+                mark_dirty: false,
+                cancel_autosave: false,
+                schedule_autosave: false,
+            }
+        );
+        let edit = edit_signal(true, false, false);
+        assert_eq!(
+            edit,
+            EditSignal {
+                mark_dirty: true,
+                cancel_autosave: false,
+                schedule_autosave: true,
+            }
+        );
     }
 
     #[test]

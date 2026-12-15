@@ -15,7 +15,7 @@ use gpui::{
     App, Bounds, KeyBinding, Menu, MenuItem, Pixels, WindowBounds, WindowOptions, actions, point,
     prelude::*, px, size,
 };
-use workspace::WorkspaceView;
+use workspace::{WORKSPACE_CONTEXT, WorkspaceView};
 
 actions!(
     typort_app,
@@ -61,9 +61,26 @@ fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     }
 }
 
+/// macOS `Quit Typort` shortcut, matching the `Typort → Quit Typort` menu item.
+/// Non-macOS builds expose Quit under `File → Quit` without a dedicated binding.
+pub const fn quit_shortcut(macos: bool) -> Option<&'static str> {
+    if macos { Some("cmd-q") } else { None }
+}
+
+/// Workspace-level `Mod+/` binding so the source-mode toggle keeps working
+/// when a chrome control (rather than the editor canvas) owns focus.
+pub const fn workspace_source_toggle_keystroke(macos: bool) -> &'static str {
+    if macos { "cmd-/" } else { "ctrl-/" }
+}
+
 /// Global shortcuts owned by the shell: File actions use the platform primary
-/// modifier; editor-local bindings are appended untouched.
+/// modifier; workspace-level source toggle backs up the editor binding; macOS
+/// binds Cmd+Q to Quit. Editor-local bindings are appended untouched.
 fn app_key_bindings() -> Vec<KeyBinding> {
+    app_key_bindings_for(cfg!(target_os = "macos"))
+}
+
+fn app_key_bindings_for(macos: bool) -> Vec<KeyBinding> {
     macro_rules! file_bindings {
         ($prefix:literal) => {
             vec![
@@ -75,12 +92,20 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         };
     }
 
-    let mut bindings = if cfg!(target_os = "macos") {
+    let mut bindings = if macos {
         file_bindings!("cmd-")
     } else {
         file_bindings!("ctrl-")
     };
     bindings.extend(typort_editor::key_bindings());
+    bindings.push(KeyBinding::new(
+        workspace_source_toggle_keystroke(macos),
+        typort_editor::ToggleSourceMode,
+        Some(WORKSPACE_CONTEXT),
+    ));
+    if let Some(keystroke) = quit_shortcut(macos) {
+        bindings.push(KeyBinding::new(keystroke, Quit, None));
+    }
     bindings
 }
 
@@ -144,10 +169,41 @@ mod tests {
     }
 
     #[test]
-    fn shell_bindings_extend_editor_bindings_with_four_file_shortcuts() {
-        let shell = app_key_bindings();
+    fn shell_bindings_add_file_workspace_and_quit_shortcuts() {
         let editor = typort_editor::key_bindings();
-        assert_eq!(shell.len(), editor.len() + 4);
+        // File New/Open/Save/SaveAs + workspace-level Mod+/ (+ Cmd+Q on macOS).
+        assert_eq!(
+            app_key_bindings_for(false).len(),
+            editor.len() + 4 + 1,
+            "non-macOS shell bindings"
+        );
+        assert_eq!(
+            app_key_bindings_for(true).len(),
+            editor.len() + 4 + 1 + 1,
+            "macOS shell bindings include Cmd+Q"
+        );
+        assert_eq!(
+            app_key_bindings().len(),
+            editor.len() + 4 + 1 + usize::from(cfg!(target_os = "macos"))
+        );
+    }
+
+    #[test]
+    fn macos_quit_menu_shortcut_is_cmd_q() {
+        assert_eq!(quit_shortcut(true), Some("cmd-q"));
+        assert_eq!(quit_shortcut(false), None);
+        let menus = app_menus();
+        if cfg!(target_os = "macos") {
+            let app_menu = menu_named(&menus, "Typort").expect("Typort app menu");
+            assert_eq!(app_menu.items.len(), 1);
+        }
+    }
+
+    #[test]
+    fn workspace_source_toggle_shortcut_uses_primary_modifier() {
+        assert_eq!(workspace_source_toggle_keystroke(true), "cmd-/");
+        assert_eq!(workspace_source_toggle_keystroke(false), "ctrl-/");
+        assert_eq!(WORKSPACE_CONTEXT, "TyportWorkspace");
     }
 
     #[test]

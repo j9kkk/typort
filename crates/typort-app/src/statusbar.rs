@@ -8,8 +8,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Div, FocusHandle, FontFallbacks, FontWeight, Hsla, IntoElement, Rgba,
-    SharedString, Stateful, Window, div, font, px,
+    App, ClickEvent, Div, FocusHandle, FontFallbacks, FontWeight, Hsla, IntoElement, MouseButton,
+    Rgba, SharedString, Stateful, Window, div, font, px,
 };
 use typort_core::{DocumentStats, document_stats};
 use typort_theme::{Color, ThemeMode, ThemeTokens};
@@ -156,6 +156,12 @@ fn status_button(
         .id(id)
         .track_focus(focus)
         .focus(move |style| style.border(px(focus_width)).border_color(focus_ring))
+        // Keep keyboard focus on the editor canvas: clicking a status-bar
+        // button must not steal focus from `EditorView`, otherwise `Mod+/`,
+        // undo and the Edit/Format/View menu actions would stop dispatching.
+        .on_mouse_down(MouseButton::Left, |_event, window, _cx| {
+            window.prevent_default();
+        })
         .flex()
         .items_center()
         .h(px(theme.spacing.statusbar_height - theme.spacing.xs))

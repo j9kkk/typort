@@ -5,8 +5,17 @@
 //! keeps the filename truly centered. Windows renders its own caption area:
 //! left-aligned filename + dirty dot, right-aligned standard
 //! minimize/maximize/close controls backed by [`WindowControlArea`] hit tests
-//! (`HTCAPTION`/`HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE`). Linux uses native
-//! server-side decorations, so only the document title group is drawn.
+//! (`HTCAPTION`/`HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE`). The native hit areas
+//! are the single source of truth on Windows: caption buttons carry no GPUI
+//! `on_click` handler, so `WM_NCLBUTTONUP` cannot both run a click callback
+//! and the native `SW_MINIMIZE`/`SW_MAXIMIZE`/`WM_CLOSE` transition.
+//! Interactive titlebar elements (mode chip, caption buttons) call
+//! [`InteractiveElement::occlude`] so the full-width drag layer painted
+//! underneath never enters the hit-test list at their coordinates — on macOS
+//! this keeps clicks from falling through to `start_window_move`, and on
+//! Windows it keeps `WM_NCHITTEST` from classifying them as `HTCAPTION`.
+//! Linux uses native server-side decorations, so only the document title
+//! group is drawn.
 
 use gpui::prelude::*;
 use gpui::{
@@ -159,11 +168,13 @@ where
 
     let dot_size = spacing.xs + spacing.xxs;
     let dirty_dot = div()
+        .flex_shrink_0()
         .size(px(dot_size))
         .rounded(px(dot_size / 2.0))
         .bg(dirty_color);
 
     let file_name = div()
+        .min_w(px(0.0))
         .overflow_hidden()
         .whitespace_nowrap()
         .text_ellipsis()
@@ -172,6 +183,7 @@ where
     let mode_chip = mode_chip_label(model.source_mode).map(|label| {
         div()
             .id("titlebar-mode-chip")
+            .occlude()
             .track_focus(chip_focus)
             .focus(move |style| {
                 style
@@ -179,6 +191,7 @@ where
                     .border_color(focus_ring)
             })
             .flex()
+            .flex_shrink_0()
             .items_center()
             .px(px(spacing.sm))
             .py(px(spacing.xxs))
@@ -202,6 +215,10 @@ where
         .min_w(px(0.0))
         .child(
             div()
+                .flex()
+                .items_center()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .text_size(px(typo.font_size_ui))
                 .font(ui_font(theme, typo.font_weight_medium))
                 .text_color(title_color)
@@ -237,21 +254,18 @@ where
             "window-control-minimize",
             "─",
             WindowControlArea::Min,
-            |_event, window, _cx| window.minimize_window(),
         ))
         .child(window_control(
             theme,
             "window-control-maximize",
             "□",
             WindowControlArea::Max,
-            |_event, window, _cx| window.zoom_window(),
         ))
         .child(window_control(
             theme,
             "window-control-close",
             "✕",
             WindowControlArea::Close,
-            |_event, window, _cx| window.remove_window(),
         ));
 
     let content = div()
@@ -292,15 +306,18 @@ where
         .child(content)
 }
 
+/// Standard Windows caption button. The native [`WindowControlArea`] drives
+/// minimize / maximize-restore / close through `WM_NCHITTEST` +
+/// `WM_NCLBUTTONUP`; there is deliberately no GPUI click handler here so the
+/// native transition runs exactly once. `.occlude()` keeps the drag layer
+/// beneath this button out of the hit-test list.
 fn window_control(
     theme: &ThemeTokens,
     id: &'static str,
     glyph: &'static str,
     area: WindowControlArea,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let hover_bg = hsla(theme.bg_hover);
-    let active_bg = hsla(theme.bg_active);
     let idle_text = hsla(theme.text_secondary);
     let hover_text = hsla(theme.text_primary);
     let font = ui_font(theme, theme.typography.font_weight_medium);
@@ -308,6 +325,7 @@ fn window_control(
 
     div()
         .id(id)
+        .occlude()
         .flex()
         .items_center()
         .justify_center()
@@ -319,8 +337,6 @@ fn window_control(
         .text_color(idle_text)
         .cursor_pointer()
         .hover(move |style| style.bg(hover_bg).text_color(hover_text))
-        .active(move |style| style.bg(active_bg))
-        .on_click(on_click)
         .child(glyph)
 }
 

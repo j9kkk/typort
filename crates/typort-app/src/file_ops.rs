@@ -139,6 +139,14 @@ impl AutoSaveTimer {
         self.deadline = None;
     }
 
+    /// Time left until the pending deadline at `now`, or `None` when no
+    /// autosave is armed. Used by the async debounce loop to keep waiting when
+    /// an OS/futures timer wakes early instead of dropping the save.
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
     /// Whether the armed deadline has elapsed at `now`.
     pub fn is_due(&self, now: Instant) -> bool {
         self.deadline.is_some_and(|deadline| now >= deadline)
@@ -272,8 +280,49 @@ mod tests {
         let mut timer = AutoSaveTimer::new();
         timer.schedule(start);
         timer.cancel();
+        assert_eq!(timer.remaining(start + Duration::from_secs(1)), None);
         assert!(!timer.is_due(start + Duration::from_secs(1)));
         assert!(!timer.take_if_due(start + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn autosave_timer_early_wake_keeps_pending_save_until_due() {
+        // Mirrors the async debounce loop: every wake-up asks for the time
+        // remaining; a timer that fires 1ms early must yield a positive wait
+        // rather than consume/drop the pending save.
+        let start = Instant::now();
+        let mut timer = AutoSaveTimer::new();
+        timer.schedule(start);
+        assert_eq!(timer.remaining(start), Some(AUTOSAVE_DELAY));
+        assert_eq!(
+            timer.remaining(start + Duration::from_millis(1495)),
+            Some(Duration::from_millis(5))
+        );
+        assert!(!timer.take_if_due(start + Duration::from_millis(1499)));
+        assert_eq!(
+            timer.remaining(start + Duration::from_millis(1499)),
+            Some(Duration::from_millis(1))
+        );
+
+        // Simulate a timer that wakes early several times (always before the
+        // deadline): each wake yields a positive remaining wait, so the save
+        // stays armed until the deadline is finally reached.
+        let mut now = start;
+        for _ in 0..3 {
+            let remaining = timer.remaining(now).expect("timer armed");
+            assert!(!remaining.is_zero());
+            // Sleep only half the reported wait to model an early wake.
+            now += remaining / 2;
+            assert!(timer.remaining(now).is_some_and(|left| left < remaining));
+            assert!(!timer.is_due(now));
+            assert!(!timer.take_if_due(now));
+        }
+        assert!(timer.remaining(now).is_some());
+        let due = now + timer.remaining(now).expect("timer still armed");
+        assert!(timer.is_due(due));
+        assert!(timer.take_if_due(due));
+        assert_eq!(timer.remaining(due), None);
+        assert!(due >= start + AUTOSAVE_DELAY);
     }
 
     #[test]
