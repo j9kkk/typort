@@ -31,4 +31,4 @@ pub use input::{
     selected_text_utf16, text_for_utf16_range, unmark_text, utf16_range_to_bytes,
 };
 pub use source_render::build_source_row_visual;
-pub use view::{EditorState, EditorView, ScrollAnchor, ViewMode};
+pub use view::{EditorEvent, EditorState, EditorView, ScrollAnchor, ViewMode};

@@ -230,7 +230,10 @@ impl EntityInputHandler for EditorView {
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         unmark_text(&mut self.state);
-        cx.notify();
+        // `settle_ime` retains the composed pre-edit text as a real edit; emit
+        // `Changed` so the shell mirrors dirty state and re-arms autosave that
+        // was suppressed while the composition was marked.
+        self.after_edit(cx);
     }
 
     fn replace_text_in_range(
@@ -294,7 +297,9 @@ impl EntityInputHandler for EditorView {
             anchor: bytes.start,
             head: bytes.end,
         });
-        cx.notify();
+        // Selection changes feed the status bar's live selection word count;
+        // emit `Changed` just like keyboard/mouse selection moves do.
+        self.after_edit(cx);
     }
 
     fn text_length_utf16(
