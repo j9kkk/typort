@@ -1,5 +1,11 @@
-//! Source-mode row rendering: raw Markdown with line numbers (gutter is added
-//! by [`crate::EditorView`]) and syntax coloring driven by `ThemeTokens`.
+//! Source-mode row rendering: raw Markdown with line numbers and syntax
+//! coloring driven by `ThemeTokens`.
+//!
+//! A source row maps one buffer line to one logical [`VisualLine`] and carries
+//! its line-number [`RowGutter`]. [`crate::wrapped_text::RowElement`] soft
+//! wraps the text against the row width minus gutter, paddings and border;
+//! wrapped continuation lines keep the gutter blank and the first visual line
+//! shows the original line number.
 
 use std::ops::Range;
 
@@ -7,7 +13,8 @@ use typort_core::{BlockKind, InlineKind, SearchMatch, StyleKind};
 use typort_theme::ThemeTokens;
 
 use crate::block_render::{
-    RowVisual, SearchHighlights, TextStyle, VisualLine, assemble_spans, syntax_class_color,
+    RowGutter, RowVisual, SearchHighlights, TextStyle, VisualLine, assemble_spans,
+    syntax_class_color,
 };
 use crate::highlight::highlight_code;
 use crate::view::EditorState;
@@ -146,10 +153,31 @@ pub fn build_source_row_visual(
         spans,
     };
 
+    let total_lines = buffer.len_lines().max(1);
+    let digits = total_lines.to_string().len().max(1);
+    let gutter = RowGutter {
+        label: (line_idx + 1).to_string(),
+        width: source_gutter_width(digits, theme),
+        padding_right: theme.spacing.sm,
+        font_size: typo.font_size_code,
+        line_height: typo.font_size_code * typo.line_height_code,
+        color: theme.text_tertiary,
+    };
+
     RowVisual {
         lines: vec![line],
+        gutter: Some(gutter),
         ..RowVisual::default()
     }
+}
+
+/// Width of the Source-mode line-number gutter for `digits`-digit labels.
+///
+/// The row's text wrap width is `row_width - gutter.width` (see
+/// [`crate::wrapped_text::text_wrap_width`]), so a 1000-line document's text
+/// never overlaps its line numbers or clips on the right edge.
+pub fn source_gutter_width(digits: usize, theme: &ThemeTokens) -> f32 {
+    theme.typography.font_size_code * 0.62 * digits.max(1) as f32 + theme.spacing.sm
 }
 
 fn source_plain_style(theme: &ThemeTokens) -> TextStyle {

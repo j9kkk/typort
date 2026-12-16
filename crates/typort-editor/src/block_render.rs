@@ -8,21 +8,13 @@
 //!   `Window::text_system`, paints backgrounds/selection/IME underline/caret
 //!   and records its geometry in the shared layout cache for mouse hit-testing.
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::ops::Range;
-use std::rc::Rc;
 
-use gpui::{
-    App, BorderStyle, Bounds, Corners, Edges, Element, ElementId, FontFallbacks, FontStyle,
-    FontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId, PaintQuad, Pixels, Point,
-    Rgba, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle,
-    Window, fill, font, point, px, relative, size,
-};
-use typort_core::{BlockKind, BlockNode, ByteOffset, ProjectedBlock, StyleKind};
+use gpui::{Hsla, Rgba};
+use typort_core::{BlockKind, BlockNode, ProjectedBlock, StyleKind};
 use typort_theme::{Color, ThemeTokens};
 
-use crate::highlight::{HighlightSpan, SyntaxClass, highlight_code};
+use crate::highlight::SyntaxClass;
 
 // ---- Public geometry / visual data ----------------------------------------
 
@@ -96,7 +88,7 @@ impl TextStyle {
         style
     }
 
-    fn for_code(theme: &ThemeTokens) -> Self {
+    pub(crate) fn for_code(theme: &ThemeTokens) -> Self {
         Self {
             color: theme.text_primary,
             weight: theme.typography.font_weight_regular,
@@ -161,13 +153,28 @@ pub struct RowVisual {
     pub hr_thickness: f32,
     pub min_height: f32,
     pub task_toggle: Option<TaskToggle>,
-    /// Language label painted at the top-right corner of an inactive fenced
-    /// code block (hidden while the caret is inside the block so the fence
-    /// line itself is editable).
-    pub language_label: Option<String>,
+    /// Independent top info bar of an inactive fenced code block (language
+    /// label). Painted above the code body so no code line can overlap it.
+    pub code_header: Option<crate::code_block::CodeBlockHeader>,
+    /// Line-number gutter painted inside a Source-mode row. The gutter width
+    /// is subtracted from the wrap width so wrapped continuation lines stay
+    /// blank on the left and text never overflows the row.
+    pub gutter: Option<RowGutter>,
     /// Opacity multiplier applied to the row in focus mode (`1.0` = fully
     /// opaque; non-active blocks use `ThemeTokens::focus_dim_opacity`).
     pub dim_opacity: f32,
+}
+
+/// Source-mode line-number gutter owned by a row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowGutter {
+    pub label: String,
+    pub width: f32,
+    pub padding_right: f32,
+    pub font_size: f32,
+    /// Pixel height of the gutter line (one visual line).
+    pub line_height: f32,
+    pub color: Color,
 }
 
 impl Default for RowVisual {
@@ -189,7 +196,8 @@ impl Default for RowVisual {
             hr_thickness: 1.0,
             min_height: 0.0,
             task_toggle: None,
-            language_label: None,
+            code_header: None,
+            gutter: None,
             dim_opacity: 1.0,
         }
     }
@@ -219,66 +227,6 @@ pub struct RowDecorations {
     pub search_active: Option<Range<usize>>,
 }
 
-/// Cached geometry for a shaped line, used by mouse hit-testing.
-#[derive(Clone)]
-pub struct LineGeometry {
-    pub origin: Point<Pixels>,
-    pub line_height: Pixels,
-    pub display_range: Range<usize>,
-    pub shaped: ShapedLine,
-}
-
-/// Cached geometry of one visible row.
-pub struct RowGeometry {
-    pub kind: RowKind,
-    pub bounds: Bounds<Pixels>,
-    pub lines: Vec<LineGeometry>,
-    pub task_toggle: Option<Bounds<Pixels>>,
-    pub fallback_offset: ByteOffset,
-    pub stamp: u64,
-}
-
-/// Shared cache populated during prepaint of the visible rows.
-///
-/// Entries are keyed by [`RowKind`] so a row recycled by the virtual list
-/// replaces its previous geometry, and each prepaint gets a monotonically
-/// increasing stamp so stale off-screen entries that still overlap the current
-/// viewport can never win a hit test over freshly painted rows.
-pub struct LayoutCache {
-    rows: RefCell<HashMap<RowKind, RowGeometry>>,
-    stamp: Cell<u64>,
-}
-
-impl Default for LayoutCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LayoutCache {
-    pub fn new() -> Self {
-        Self {
-            rows: RefCell::new(HashMap::new()),
-            stamp: Cell::new(0),
-        }
-    }
-
-    pub fn clear(&self) {
-        self.rows.borrow_mut().clear();
-    }
-
-    pub fn insert(&self, mut row: RowGeometry) {
-        let next = self.stamp.get().wrapping_add(1);
-        self.stamp.set(next);
-        row.stamp = next;
-        self.rows.borrow_mut().insert(row.kind, row);
-    }
-
-    pub(crate) fn with_rows<R>(&self, f: impl FnOnce(&HashMap<RowKind, RowGeometry>) -> R) -> R {
-        f(&self.rows.borrow())
-    }
-}
-
 // ---- Pure visual builders --------------------------------------------------
 
 /// Build the live-preview visual for a projected block.
@@ -287,6 +235,10 @@ pub fn build_block_row_visual(
     block: &BlockNode,
     theme: &ThemeTokens,
 ) -> RowVisual {
+    if matches!(block.kind, BlockKind::CodeFence { .. }) {
+        return crate::code_block::build_code_block_visual(projected, block, theme);
+    }
+
     let mut visual = RowVisual {
         hr_thickness: theme.border_width,
         ..RowVisual::default()
@@ -306,39 +258,20 @@ pub fn build_block_row_visual(
         BlockKind::Heading { level, .. } => {
             (heading_font_size(*level, theme), typo.line_height_heading)
         }
-        BlockKind::CodeFence { .. } => (typo.font_size_code, typo.line_height_code),
         _ => (typo.font_size_body, typo.line_height_body),
     };
     let base_style = match &block.kind {
         BlockKind::Heading { level, .. } => TextStyle::from_kind(StyleKind::Heading(*level), theme),
         BlockKind::BlockQuote { .. } => TextStyle::from_kind(StyleKind::Quote, theme),
-        BlockKind::CodeFence { .. } => TextStyle::for_code(theme),
         BlockKind::ThematicBreak => TextStyle::from_kind(StyleKind::ThematicBreak, theme),
         _ => TextStyle::from_kind(StyleKind::Plain, theme),
     };
-    let force_mono = matches!(block.kind, BlockKind::CodeFence { .. });
 
     let display = &projected.display_text;
     let raw_lines = split_display_lines(display);
     let mut lines = Vec::with_capacity(raw_lines.len());
     let offset_map = &projected.offset_map;
 
-    // Precompute code highlighting and task checkbox overlays in display space.
-    let code_highlights: Option<(usize, Vec<HighlightSpan>)> = match &block.kind {
-        BlockKind::CodeFence {
-            language,
-            content_range,
-            ..
-        } => {
-            let content_start = offset_map.buffer_to_display(content_range.start);
-            let code = display
-                .get(content_start..content_start + content_range.len())
-                .unwrap_or("");
-            let spans = highlight_code(code, language.as_deref());
-            Some((content_start, spans.as_ref().clone()))
-        }
-        _ => None,
-    };
     let task_marker = match &block.kind {
         BlockKind::ListItem {
             task: Some(checked),
@@ -377,18 +310,6 @@ pub fn build_block_row_visual(
             }
         }
 
-        if let Some((content_start, spans)) = &code_highlights {
-            for span in spans {
-                let start = (content_start + span.range.start).max(line_range.start);
-                let end = (content_start + span.range.end).min(line_range.end);
-                if end > start {
-                    let mut style = TextStyle::for_code(theme);
-                    style.color = syntax_class_color(span.class, theme);
-                    overlays.push((start - line_range.start..end - line_range.start, style));
-                }
-            }
-        }
-
         if let Some((marker, color)) = &task_marker {
             let start = marker.start.max(line_range.start);
             let end = marker.end.min(line_range.end);
@@ -400,7 +321,7 @@ pub fn build_block_row_visual(
             }
         }
 
-        let spans = assemble_spans(line_len, &base_style, &overlays, force_mono);
+        let spans = assemble_spans(line_len, &base_style, &overlays, false);
         lines.push(VisualLine {
             text,
             range: line_range,
@@ -435,30 +356,10 @@ pub fn build_block_row_visual(
             visual.border_width = theme.border_width;
             visual.border = Some(theme.border_subtle);
         }
-        BlockKind::CodeFence { .. } => {
-            visual.background = Some(theme.syntax_code_block_bg);
-            visual.border = Some(theme.syntax_code_block_border);
-            visual.border_width = theme.border_width;
-            visual.radius = theme.radius_control;
-            visual.padding_left = theme.spacing.code_block_padding_x;
-            visual.padding_right = theme.spacing.code_block_padding_x;
-            visual.padding_top = theme.spacing.code_block_padding_y;
-            visual.padding_bottom = theme.spacing.code_block_padding_y;
-            if !projected.reveal_syntax
-                && let BlockKind::CodeFence {
-                    language: Some(language),
-                    ..
-                } = &block.kind
-            {
-                let label = language.trim();
-                if !label.is_empty() {
-                    visual.language_label = Some(label.to_owned());
-                }
-            }
-        }
         BlockKind::Blank => {
             visual.min_height = theme.spacing.paragraph_gap;
         }
+        BlockKind::CodeFence { .. } => unreachable!("code fences are built by code_block"),
     }
 
     visual.lines = lines;
@@ -580,6 +481,11 @@ pub fn apply_focus_dim(visual: &mut RowVisual, opacity: f32) {
     visual.left_bar = visual.left_bar.map(|color| scale_alpha(color, opacity));
     visual.border = visual.border.map(|color| scale_alpha(color, opacity));
     visual.hr_color = visual.hr_color.map(|color| scale_alpha(color, opacity));
+    if let Some(header) = &mut visual.code_header {
+        header.color = scale_alpha(header.color, opacity);
+        header.background = scale_alpha(header.background, opacity);
+        header.divider = scale_alpha(header.divider, opacity);
+    }
 }
 
 /// Theme color used for search match backgrounds (active vs regular).
@@ -662,491 +568,6 @@ pub fn to_hsla(color: Color) -> Hsla {
     to_rgba(color).into()
 }
 
-fn font_for(theme: &ThemeTokens, mono: bool, weight: u16, italic: bool) -> gpui::Font {
-    let typo = &theme.typography;
-    let (family, fallback) = if mono {
-        (typo.mono_font, typo.mono_fallback_font)
-    } else {
-        (typo.ui_font, typo.ui_fallback_font)
-    };
-    let mut font = font(family);
-    font.weight = FontWeight(f32::from(weight));
-    font.style = if italic {
-        FontStyle::Italic
-    } else {
-        FontStyle::Normal
-    };
-    font.fallbacks = Some(FontFallbacks::from_fonts(vec![fallback.to_owned()]));
-    font
-}
-
-fn build_text_runs(
-    visual: &VisualLine,
-    decorations: &RowDecorations,
-    theme: &ThemeTokens,
-) -> Vec<TextRun> {
-    let text = &visual.text;
-    let line_len = text.len();
-    let marked_local = decorations.marked.as_ref().and_then(|marked| {
-        let raw_start = marked.start.max(visual.range.start);
-        let raw_end = marked.end.min(visual.range.end);
-        if raw_end <= raw_start {
-            return None;
-        }
-        let start = raw_start - visual.range.start;
-        let end = raw_end - visual.range.start;
-        let start = snap_char_boundary(text, start.min(line_len));
-        let end = snap_char_boundary(text, end.min(line_len));
-        (end > start).then_some(start..end)
-    });
-
-    let mut runs = Vec::with_capacity(visual.spans.len());
-    let mut covered = 0usize;
-    for span in &visual.spans {
-        // Defensive: span boundaries are byte offsets; if projection ever
-        // produces an offset inside a multi-byte character, snap it back to a
-        // char boundary so GPUI never slices text mid-character.
-        let span_start = snap_char_boundary(text, span.range.start.min(line_len));
-        let span_end = snap_char_boundary(text, span.range.end.min(line_len));
-        if span_end <= span_start {
-            continue;
-        }
-        let mut cuts = vec![span_start, span_end];
-        if let Some(marked) = &marked_local {
-            for cut in [marked.start, marked.end] {
-                if cut > span_start && cut < span_end {
-                    cuts.push(cut);
-                }
-            }
-        }
-        cuts.sort_unstable();
-        cuts.dedup();
-
-        for window in cuts.windows(2) {
-            let start = window[0];
-            let end = window[1];
-            if end <= start {
-                continue;
-            }
-            let marked = marked_local
-                .as_ref()
-                .is_some_and(|marked| start >= marked.start && end <= marked.end);
-            let underline = if marked {
-                Some(UnderlineStyle {
-                    thickness: px(theme.border_width),
-                    color: Some(to_hsla(theme.caret)),
-                    wavy: false,
-                })
-            } else if span.underline {
-                Some(UnderlineStyle {
-                    thickness: px(theme.border_width),
-                    color: Some(to_hsla(span.color)),
-                    wavy: false,
-                })
-            } else {
-                None
-            };
-            let strikethrough = span.strikethrough.then(|| StrikethroughStyle {
-                thickness: px(theme.border_width),
-                color: Some(to_hsla(span.color)),
-            });
-            runs.push(TextRun {
-                len: end - start,
-                font: font_for(theme, span.mono, span.weight, span.italic),
-                color: to_hsla(span.color),
-                background_color: span.background.map(to_hsla),
-                underline,
-                strikethrough,
-            });
-            covered += end - start;
-        }
-    }
-    if !visual.text.is_empty() && covered != line_len {
-        // Defensive fallback: never hand GPUI runs that do not cover the whole
-        // line (stale/mid-UTF-8 span ranges would shift or drop text). Draw
-        // the line with one plain run covering every byte instead.
-        return vec![TextRun {
-            len: line_len,
-            font: font_for(theme, false, theme.typography.font_weight_regular, false),
-            color: to_hsla(theme.text_primary),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-    }
-    runs
-}
-
-fn snap_char_boundary(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-// ---- Custom element --------------------------------------------------------
-
-/// A visible row (live-preview block or source line) rendered as text.
-pub struct RowElement {
-    pub view: gpui::Entity<crate::view::EditorView>,
-    pub kind: RowKind,
-    pub cache: Rc<LayoutCache>,
-}
-
-/// Prepaint output consumed by `paint`.
-pub struct RenderedRow {
-    pub lines: Vec<LineGeometry>,
-    pub task_toggle: Option<Bounds<Pixels>>,
-    pub language_label: Option<ShapedLine>,
-    pub language_label_height: Pixels,
-    pub fallback_offset: ByteOffset,
-    pub selection: Option<Range<usize>>,
-    pub caret: Option<usize>,
-    pub search_highlights: Vec<(Range<usize>, Hsla)>,
-    pub selection_bg: Hsla,
-    pub caret_color: Hsla,
-    pub caret_width: Pixels,
-    pub fallback_bg: Hsla,
-    pub fallback_border: Hsla,
-}
-
-impl Element for RowElement {
-    type RequestLayoutState = Option<RowVisual>;
-    type PrepaintState = Option<(RowVisual, RenderedRow)>;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let visual = self.view.read(cx).row_visual(self.kind);
-        let is_source = matches!(self.kind, RowKind::SourceLine(_));
-        let mut style = Style::default();
-        style.size.width = relative(1.0).into();
-        if is_source {
-            style.flex_grow = 1.0;
-            style.flex_shrink = 1.0;
-        }
-        let height = match &visual {
-            Some(visual) => row_height(visual),
-            None => 0.0,
-        };
-        style.size.height = px(height).into();
-        let layout_id = window.request_layout(style, [], cx);
-        (layout_id, visual)
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let visual = request_layout.take()?;
-        let (theme, decorations, fallback_offset) = {
-            let view = self.view.read(cx);
-            (
-                view.theme.clone(),
-                view.row_decorations(self.kind),
-                view.fallback_offset(self.kind),
-            )
-        };
-
-        let text_x = bounds.origin.x + px(text_origin_offset_x(&visual));
-        let mut y = bounds.origin.y + px(visual.padding_top + visual.border_width);
-        let mut lines = Vec::with_capacity(visual.lines.len());
-
-        for line_visual in &visual.lines {
-            let runs = build_text_runs(line_visual, &decorations, &theme);
-            let font_size = px(line_visual.font_size);
-            let shaped = window.text_system().shape_line(
-                SharedString::from(line_visual.text.clone()),
-                font_size,
-                &runs,
-                None,
-            );
-            let line_height = px(line_visual.font_size * line_visual.line_height);
-            lines.push(LineGeometry {
-                origin: point(text_x, y),
-                line_height,
-                display_range: line_visual.range.clone(),
-                shaped,
-            });
-            y += line_height;
-        }
-
-        let language_label = visual.language_label.as_ref().map(|label| {
-            let font_size = px(theme.typography.font_size_caption);
-            let run = TextRun {
-                len: label.len(),
-                font: font_for(&theme, true, theme.typography.font_weight_medium, false),
-                color: to_hsla(scale_alpha(
-                    theme.syntax_code_block_border,
-                    visual.dim_opacity,
-                )),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            window.text_system().shape_line(
-                SharedString::from(label.clone()),
-                font_size,
-                &[run],
-                None,
-            )
-        });
-        let language_label_height =
-            px(theme.typography.font_size_caption * theme.typography.line_height_ui);
-
-        let task_toggle = visual.task_toggle.as_ref().and_then(|toggle| {
-            lines.iter().find_map(|line| {
-                let start = toggle.marker_range.start.max(line.display_range.start);
-                let end = toggle.marker_range.end.min(line.display_range.end);
-                if end <= start {
-                    return None;
-                }
-                let local_start = start - line.display_range.start;
-                let local_end = end - line.display_range.start;
-                let x1 = line.origin.x + line.shaped.x_for_index(local_start);
-                let x2 = line.origin.x + line.shaped.x_for_index(local_end);
-                Some(Bounds::new(
-                    point(x1, line.origin.y),
-                    size((x2 - x1).max(px(4.0)), line.line_height),
-                ))
-            })
-        });
-
-        let geometry_lines = lines.clone();
-        self.cache.insert(RowGeometry {
-            kind: self.kind,
-            bounds,
-            lines: geometry_lines,
-            task_toggle,
-            fallback_offset,
-            stamp: 0,
-        });
-
-        let search_highlights: Vec<(Range<usize>, Hsla)> = search_highlight_runs(
-            &decorations.search_matches,
-            decorations.search_active.clone(),
-            &theme,
-        )
-        .into_iter()
-        .map(|(range, color)| (range, to_hsla(color)))
-        .collect();
-
-        let rendered = RenderedRow {
-            lines,
-            task_toggle,
-            language_label,
-            language_label_height,
-            fallback_offset,
-            selection: decorations.selection,
-            caret: decorations.caret,
-            search_highlights,
-            selection_bg: to_hsla(theme.selection_bg),
-            caret_color: to_hsla(theme.caret),
-            caret_width: px(theme.border_width * 1.5),
-            fallback_bg: to_hsla(theme.bg),
-            fallback_border: to_hsla(theme.border),
-        };
-        Some((visual, rendered))
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let Some((visual, rendered)) = prepaint.as_ref() else {
-            return;
-        };
-
-        // Row background / border / rounded corners.
-        if visual.background.is_some() || visual.border.is_some() {
-            let background = visual
-                .background
-                .map(to_hsla)
-                .unwrap_or(rendered.fallback_bg);
-            let border_color = visual
-                .border
-                .map(to_hsla)
-                .unwrap_or(rendered.fallback_border);
-            window.paint_quad(PaintQuad {
-                bounds,
-                corner_radii: Corners::all(px(visual.radius)),
-                background: background.into(),
-                border_widths: Edges::all(px(visual.border_width)),
-                border_color,
-                border_style: BorderStyle::Solid,
-            });
-        }
-
-        if let Some(bar) = visual.left_bar {
-            let bar_bounds = Bounds::new(
-                point(
-                    bounds.origin.x + px(visual.border_width),
-                    bounds.origin.y + px(visual.border_width),
-                ),
-                size(
-                    px(visual.left_bar_width),
-                    (bounds.size.height - px(visual.border_width * 2.0)).max(px(0.0)),
-                ),
-            );
-            window.paint_quad(fill(bar_bounds, to_hsla(bar)));
-        }
-
-        if visual.hr {
-            if let Some(color) = visual.hr_color {
-                let thickness = px(visual.hr_thickness);
-                let line_bounds = Bounds::new(
-                    point(
-                        bounds.origin.x,
-                        bounds.origin.y + (bounds.size.height - thickness) / 2.0,
-                    ),
-                    size(bounds.size.width, thickness),
-                );
-                window.paint_quad(fill(line_bounds, to_hsla(color)));
-            }
-            return;
-        }
-
-        // Search match backgrounds sit behind selection and text: regular
-        // matches use `search_match_bg`, the active match emphasises with
-        // `search_match_active_bg`.
-        for (range, color) in &rendered.search_highlights {
-            for line in &rendered.lines {
-                let start = range.start.max(line.display_range.start);
-                let end = range.end.min(line.display_range.end);
-                if end <= start {
-                    continue;
-                }
-                let local_start = start - line.display_range.start;
-                let local_end = end - line.display_range.start;
-                let x1 = line.origin.x + line.shaped.x_for_index(local_start);
-                let x2 = line.origin.x + line.shaped.x_for_index(local_end);
-                if x2 > x1 {
-                    let rect =
-                        Bounds::new(point(x1, line.origin.y), size(x2 - x1, line.line_height));
-                    window.paint_quad(fill(rect, *color));
-                }
-            }
-        }
-
-        // Selection backgrounds behind the text.
-        if let Some(selection) = &rendered.selection {
-            for line in &rendered.lines {
-                let start = selection.start.max(line.display_range.start);
-                let end = selection.end.min(line.display_range.end);
-                if end <= start {
-                    continue;
-                }
-                let local_start = start - line.display_range.start;
-                let local_end = end - line.display_range.start;
-                let x1 = line.origin.x + line.shaped.x_for_index(local_start);
-                let x2 = line.origin.x + line.shaped.x_for_index(local_end);
-                if x2 > x1 {
-                    let rect =
-                        Bounds::new(point(x1, line.origin.y), size(x2 - x1, line.line_height));
-                    window.paint_quad(fill(rect, rendered.selection_bg));
-                }
-            }
-        }
-
-        // Text and inline backgrounds / underlines.
-        for line in &rendered.lines {
-            let _ = line.shaped.paint_background(
-                line.origin,
-                line.line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-            let _ = line.shaped.paint(
-                line.origin,
-                line.line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        }
-
-        // Inactive fenced code blocks show their language at the top-right
-        // corner (`docs/ARCHITECTURE.md` §4.3).
-        if let Some(label) = &rendered.language_label {
-            let right = bounds.origin.x + bounds.size.width
-                - px(visual.padding_right + visual.border_width);
-            let x = (right - label.width()).max(bounds.origin.x + px(visual.border_width));
-            let y = bounds.origin.y + px(visual.padding_top + visual.border_width);
-            let _ = label.paint(
-                point(x, y),
-                rendered.language_label_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        }
-
-        // Caret.
-        if let Some(caret) = rendered.caret
-            && let Some(line) = rendered
-                .lines
-                .iter()
-                .find(|line| caret >= line.display_range.start && caret <= line.display_range.end)
-        {
-            let local = caret
-                .saturating_sub(line.display_range.start)
-                .min(line.display_range.len());
-            let x = line.origin.x + line.shaped.x_for_index(local);
-            let rect = Bounds::new(
-                point(x, line.origin.y),
-                size(rendered.caret_width, line.line_height),
-            );
-            window.paint_quad(fill(rect, rendered.caret_color));
-        }
-
-        // Register IME / keyboard text input for the whole editor.
-    }
-}
-
-/// Horizontal offset of shaped text from the row's left edge. Left bars are
-/// already part of `padding_left`, so the bar width is never added twice.
-fn text_origin_offset_x(visual: &RowVisual) -> f32 {
-    visual.padding_left + visual.border_width
-}
-
-fn row_height(visual: &RowVisual) -> f32 {
-    let content: f32 = visual
-        .lines
-        .iter()
-        .map(|line| line.font_size * line.line_height)
-        .sum();
-    (visual.padding_top + visual.padding_bottom + visual.border_width * 2.0 + content)
-        .max(visual.min_height)
-}
-
 /// Small helper so `source_render` can share the same visual assembly.
 pub(crate) fn source_text_style(
     color: Color,
@@ -1170,7 +591,7 @@ pub(crate) fn source_text_style(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use typort_core::{InlineKind, parse_document, project_document};
+    use typort_core::{InlineKind, Selection, parse_document, project_document};
     use typort_theme::ThemeMode;
 
     fn theme() -> ThemeTokens {
@@ -1179,7 +600,7 @@ mod tests {
 
     fn project(
         text: &str,
-        selection: typort_core::Selection,
+        selection: Selection,
     ) -> (typort_core::DocumentAst, Vec<ProjectedBlock>) {
         let ast = parse_document(text, 1);
         let projected = project_document(&ast, text, &selection);
@@ -1190,7 +611,7 @@ mod tests {
     fn heading_visual_uses_heading_tokens_and_hides_markers_when_inactive() {
         let theme = theme();
         let text = "# Title";
-        let (ast, projected) = project(text, typort_core::Selection::collapsed(1000));
+        let (ast, projected) = project(text, Selection::collapsed(1000));
         let visual = build_block_row_visual(&projected[0], &ast.blocks[0], &theme);
         assert_eq!(visual.lines.len(), 1);
         assert_eq!(visual.lines[0].text, "Title");
@@ -1208,7 +629,7 @@ mod tests {
     fn strong_and_italic_styles_use_semantic_colors_from_theme() {
         let theme = theme();
         let text = "a **b** *c*";
-        let (ast, projected) = project(text, typort_core::Selection::collapsed(1000));
+        let (ast, projected) = project(text, Selection::collapsed(1000));
         let visual = build_block_row_visual(&projected[0], &ast.blocks[0], &theme);
         let spans = &visual.lines[0].spans;
         assert!(spans.iter().any(
@@ -1229,7 +650,7 @@ mod tests {
     fn active_block_reveals_syntax_markers_with_marker_color() {
         let theme = theme();
         let text = "**bold**";
-        let (ast, projected) = project(text, typort_core::Selection::collapsed(2));
+        let (ast, projected) = project(text, Selection::collapsed(2));
         assert!(projected[0].reveal_syntax);
         let visual = build_block_row_visual(&projected[0], &ast.blocks[0], &theme);
         assert_eq!(visual.lines[0].text, "**bold**");
@@ -1238,56 +659,10 @@ mod tests {
     }
 
     #[test]
-    fn code_fence_uses_syntect_colors_and_block_tokens() {
-        let theme = theme();
-        let text = "```rust\nfn main() { let x = 1; }\n```";
-        let (ast, projected) = project(text, typort_core::Selection::collapsed(1000));
-        let visual = build_block_row_visual(&projected[0], &ast.blocks[0], &theme);
-        assert_eq!(visual.background, Some(theme.syntax_code_block_bg));
-        assert_eq!(visual.border, Some(theme.syntax_code_block_border));
-        assert_eq!(visual.border_width, theme.border_width);
-        assert_eq!(visual.radius, theme.radius_control);
-        // Inactive fence hides the fence lines and shows the language label.
-        assert_eq!(visual.language_label.as_deref(), Some("rust"));
-        assert_eq!(visual.lines.len(), 1);
-        let code_line = &visual.lines[0];
-        assert_eq!(code_line.text, "fn main() { let x = 1; }");
-        assert!(code_line.spans.iter().all(|s| s.mono));
-        assert!(
-            code_line
-                .spans
-                .iter()
-                .any(|s| s.color == theme.syntax_keyword)
-        );
-    }
-
-    #[test]
-    fn active_code_fence_reveals_fences_and_highlights_content() {
-        let theme = theme();
-        let text = "```rust\nfn main() { let x = 1; }\n```";
-        // Caret inside the code content activates the block.
-        let (ast, projected) = project(text, typort_core::Selection::collapsed(9));
-        assert!(projected[0].reveal_syntax);
-        let visual = build_block_row_visual(&projected[0], &ast.blocks[0], &theme);
-        assert_eq!(visual.lines.len(), 3);
-        assert_eq!(visual.language_label, None);
-        assert_eq!(visual.lines[0].text, "```rust");
-        assert_eq!(visual.lines[1].text, "fn main() { let x = 1; }");
-        assert_eq!(visual.lines[2].text, "```");
-        assert!(
-            visual.lines[1]
-                .spans
-                .iter()
-                .any(|s| s.color == theme.syntax_keyword)
-        );
-        assert!(visual.lines[1].spans.iter().all(|s| s.mono));
-    }
-
-    #[test]
     fn task_list_marker_has_toggle_and_theme_color() {
         let theme = theme();
         let text = "- [ ] todo\n- [x] done\n";
-        let (ast, projected) = project(text, typort_core::Selection::collapsed(1000));
+        let (ast, projected) = project(text, Selection::collapsed(1000));
         let first = build_block_row_visual(&projected[0], &ast.blocks[0], &theme);
         assert!(first.task_toggle.is_some());
         assert!(
@@ -1310,7 +685,7 @@ mod tests {
         let theme = theme();
         let text = "- [ ] todo\n";
         let caret = text.find("todo").unwrap() + 1;
-        let (ast, projected) = project(text, typort_core::Selection::collapsed(caret));
+        let (ast, projected) = project(text, Selection::collapsed(caret));
         assert!(projected[0].reveal_syntax);
         let visual = build_block_row_visual(&projected[0], &ast.blocks[0], &theme);
         assert_eq!(visual.lines[0].text, "- [ ] todo");
@@ -1331,7 +706,7 @@ mod tests {
     fn blockquote_and_hr_use_quote_and_hr_tokens() {
         let theme = theme();
         let text = "> quoted\n\n---\n";
-        let (ast, projected) = project(text, typort_core::Selection::collapsed(1000));
+        let (ast, projected) = project(text, Selection::collapsed(1000));
         let quote = build_block_row_visual(&projected[0], &ast.blocks[0], &theme);
         assert_eq!(quote.background, Some(theme.syntax_quote_bg));
         assert_eq!(quote.left_bar, Some(theme.syntax_quote_border));
@@ -1348,7 +723,7 @@ mod tests {
             theme.spacing.blockquote_padding_x + quote.left_bar_width
         );
         assert_eq!(
-            text_origin_offset_x(&quote),
+            crate::wrapped_text::text_origin_offset_x(&quote),
             theme.border_width + quote.left_bar_width + theme.spacing.blockquote_padding_x
         );
     }
@@ -1370,125 +745,10 @@ mod tests {
     }
 
     #[test]
-    fn ime_underline_is_split_to_marked_range_on_later_line() {
-        let theme = theme();
-        let base = TextStyle::from_kind(StyleKind::Plain, &theme);
-        let visual = VisualLine {
-            text: "abcdef".to_owned(),
-            range: 10..16,
-            font_size: theme.typography.font_size_body,
-            line_height: theme.typography.line_height_body,
-            spans: vec![VisualSpan {
-                range: 0..6,
-                color: base.color,
-                weight: base.weight,
-                italic: false,
-                strikethrough: false,
-                underline: false,
-                background: None,
-                mono: true,
-            }],
-        };
-        // Marked range 12..14 is byte 2..4 of the line ("cd").
-        let decorations = RowDecorations {
-            marked: Some(12..14),
-            ..RowDecorations::default()
-        };
-        let runs = build_text_runs(&visual, &decorations, &theme);
-        assert_eq!(
-            runs.iter().map(|run| run.len).sum::<usize>(),
-            visual.text.len()
-        );
-        assert_eq!(runs.len(), 3);
-        assert!(runs[0].underline.is_none());
-        assert!(runs[1].underline.is_some());
-        assert_eq!(runs[1].underline.unwrap().thickness, px(theme.border_width));
-        assert!(runs[2].underline.is_none());
-        // A marked range on another line does not underline this line.
-        let elsewhere = RowDecorations {
-            marked: Some(20..22),
-            ..RowDecorations::default()
-        };
-        let plain_runs = build_text_runs(&visual, &elsewhere, &theme);
-        assert!(plain_runs.iter().all(|run| run.underline.is_none()));
-    }
-
-    #[test]
-    fn marked_range_on_earlier_line_does_not_underflow() {
-        let theme = theme();
-        let base = TextStyle::from_kind(StyleKind::Plain, &theme);
-        let visual = VisualLine {
-            text: "abcdef".to_owned(),
-            range: 10..16,
-            font_size: theme.typography.font_size_body,
-            line_height: theme.typography.line_height_body,
-            spans: vec![VisualSpan {
-                range: 0..6,
-                color: base.color,
-                weight: base.weight,
-                italic: false,
-                strikethrough: false,
-                underline: false,
-                background: None,
-                mono: true,
-            }],
-        };
-        // Entire marked range sits before this visual line (earlier row).
-        let earlier = RowDecorations {
-            marked: Some(2..5),
-            ..RowDecorations::default()
-        };
-        let runs = build_text_runs(&visual, &earlier, &theme);
-        assert_eq!(runs.len(), 1);
-        assert!(runs[0].underline.is_none());
-        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), 6);
-
-        // Marked range crossing into this line only underlines the overlap.
-        let overlap = RowDecorations {
-            marked: Some(4..12),
-            ..RowDecorations::default()
-        };
-        let runs = build_text_runs(&visual, &overlap, &theme);
-        assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].len, 2);
-        assert!(runs[0].underline.is_some());
-        assert!(runs[1].underline.is_none());
-    }
-
-    #[test]
-    fn decoration_thickness_comes_from_theme_border_width() {
-        let theme = theme();
-        let base = TextStyle::from_kind(StyleKind::Plain, &theme);
-        let visual = VisualLine {
-            text: "abc".to_owned(),
-            range: 0..3,
-            font_size: theme.typography.font_size_body,
-            line_height: theme.typography.line_height_body,
-            spans: vec![VisualSpan {
-                range: 0..3,
-                color: base.color,
-                weight: base.weight,
-                italic: false,
-                strikethrough: true,
-                underline: true,
-                background: None,
-                mono: false,
-            }],
-        };
-        let runs = build_text_runs(&visual, &RowDecorations::default(), &theme);
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].underline.unwrap().thickness, px(theme.border_width));
-        assert_eq!(
-            runs[0].strikethrough.unwrap().thickness,
-            px(theme.border_width)
-        );
-    }
-
-    #[test]
     fn inline_kind_is_visible_through_projected_text() {
         // Sanity check that projection + visual agree on concealed markers.
         let text = "hello `code` world";
-        let (ast, projected) = project(text, typort_core::Selection::collapsed(1000));
+        let (ast, projected) = project(text, Selection::collapsed(1000));
         assert_eq!(projected[0].display_text, "hello code world");
         let visual = build_block_row_visual(&projected[0], &ast.blocks[0], &theme());
         let colors: Vec<_> = visual.lines[0].spans.iter().map(|s| s.color).collect();
@@ -1499,75 +759,5 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s.kind, InlineKind::InlineCode))
         );
-    }
-
-    #[test]
-    fn build_text_runs_snaps_mid_character_spans_to_boundaries() {
-        let theme = theme();
-        let base = TextStyle::from_kind(StyleKind::Plain, &theme);
-        let bold = TextStyle::from_kind(StyleKind::Bold, &theme);
-        let span = |range: Range<usize>, color: Color| VisualSpan {
-            range,
-            color,
-            weight: base.weight,
-            italic: false,
-            strikethrough: false,
-            underline: false,
-            background: None,
-            mono: false,
-        };
-        // "中文a": 中 = 0..3, 文 = 3..6, a = 6..7. Spans split inside both CJK
-        // characters (0..1 and 1..4) must be snapped back to char boundaries.
-        let visual = VisualLine {
-            text: "中文a".to_owned(),
-            range: 0..7,
-            font_size: theme.typography.font_size_body,
-            line_height: theme.typography.line_height_body,
-            spans: vec![
-                span(0..1, bold.color),
-                span(1..4, base.color),
-                span(4..7, bold.color),
-            ],
-        };
-        let runs = build_text_runs(&visual, &RowDecorations::default(), &theme);
-        assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), 7);
-        let mut offset = 0;
-        for run in &runs {
-            assert!(run.len > 0);
-            assert!(visual.text.is_char_boundary(offset));
-            offset += run.len;
-            assert!(
-                visual.text.is_char_boundary(offset),
-                "run boundary {offset} splits a UTF-8 character"
-            );
-        }
-        assert_eq!(offset, visual.text.len());
-    }
-
-    #[test]
-    fn build_text_runs_falls_back_when_spans_leave_gaps() {
-        let theme = theme();
-        let base = TextStyle::from_kind(StyleKind::Plain, &theme);
-        // Spans that collapse after boundary snapping leave the line
-        // uncovered; the renderer must fall back to one plain full-line run.
-        let visual = VisualLine {
-            text: "中文".to_owned(),
-            range: 0..6,
-            font_size: theme.typography.font_size_body,
-            line_height: theme.typography.line_height_body,
-            spans: vec![VisualSpan {
-                range: 0..1,
-                color: base.color,
-                weight: base.weight,
-                italic: false,
-                strikethrough: false,
-                underline: false,
-                background: None,
-                mono: false,
-            }],
-        };
-        let runs = build_text_runs(&visual, &RowDecorations::default(), &theme);
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].len, 6);
     }
 }
