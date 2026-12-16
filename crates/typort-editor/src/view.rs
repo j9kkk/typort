@@ -19,17 +19,19 @@ use gpui::{
     anchored, deferred, div, list, px, size,
 };
 use typort_core::{
-    BlockKind, BlockNode, ByteOffset, DocumentAst, EditOp, InlineKind, InlineSpan, ProjectedBlock,
-    SearchMatch, Selection, SmartEdit, TextBuffer, auto_pair_char, parse_document,
-    project_document, smart_backspace, smart_enter, smart_tab,
+    BlockKind, BlockNode, ByteOffset, DocumentAst, EditOp, ProjectedBlock, SearchMatch, Selection,
+    SmartEdit, TextBuffer, auto_pair_char, parse_document, project_document, smart_backspace,
+    smart_enter, smart_tab,
 };
 use typort_theme::{ThemeMode, ThemeTokens};
 
 use crate::actions::{
-    Backspace, Delete, EDITOR_CONTEXT, End, Enter, Home, IndentLine, InsertLink, MoveDown,
-    MoveLeft, MoveRight, MoveUp, OutdentLine, Redo, SelectAll, SelectDown, SelectEnd, SelectHome,
-    SelectLeft, SelectRight, SelectUp, SetHeading, SetParagraph, ToggleBold, ToggleFocusMode,
-    ToggleItalic, ToggleSourceMode, ToggleTypewriterMode, Undo,
+    Backspace, ClearFormat, Copy, Cut, Delete, EDITOR_CONTEXT, End, Enter, Home, IndentLine,
+    InsertBulletList, InsertCodeBlock, InsertHr, InsertLink, InsertOrderedList, InsertQuote,
+    InsertTaskList, MoveDown, MoveLeft, MoveRight, MoveUp, OutdentLine, Paste, Redo, SelectAll,
+    SelectDown, SelectEnd, SelectHome, SelectLeft, SelectRight, SelectUp, SetHeading, SetParagraph,
+    ToggleBold, ToggleFocusMode, ToggleInlineCode, ToggleItalic, ToggleSourceMode,
+    ToggleStrikethrough, ToggleTypewriterMode, Undo,
 };
 use crate::block_render::{RowDecorations, RowKind, RowVisual, apply_focus_dim, to_rgba};
 use crate::context_menu::{
@@ -75,32 +77,6 @@ impl Default for ScrollAnchor {
         Self {
             byte_offset: 0,
             offset_in_item: 0.0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InlineWrap {
-    Bold,
-    Italic,
-    Link,
-}
-
-impl InlineWrap {
-    fn matches(self, kind: &InlineKind) -> bool {
-        matches!(
-            (self, kind),
-            (InlineWrap::Bold, InlineKind::Bold)
-                | (InlineWrap::Italic, InlineKind::Italic)
-                | (InlineWrap::Link, InlineKind::Link { .. })
-        )
-    }
-
-    fn marker(self) -> &'static str {
-        match self {
-            InlineWrap::Bold => "**",
-            InlineWrap::Italic => "*",
-            InlineWrap::Link => "",
         }
     }
 }
@@ -817,209 +793,6 @@ impl EditorState {
             tr.start + char_col_to_byte(slice, column)
         };
         self.select_or_move(selection, target, extend);
-    }
-
-    // ---- Formatting ------------------------------------------------------
-
-    fn enclosing_span(&self, selection: Selection, wrap: InlineWrap) -> Option<InlineSpan> {
-        let sel_range = selection.range();
-        self.ast
-            .blocks
-            .iter()
-            .flat_map(|block| block.inlines.iter())
-            .find(|span| {
-                wrap.matches(&span.kind)
-                    && if selection.is_collapsed() {
-                        span.range.start <= selection.head && selection.head <= span.range.end
-                    } else {
-                        sel_range.start >= span.range.start && sel_range.end <= span.range.end
-                    }
-            })
-            .cloned()
-    }
-
-    fn unwrap_span(&mut self, span: &InlineSpan) {
-        let selection = self.buffer.selection();
-        let inner_len = span.content_range.len();
-        let total_len = span.range.len();
-        let shift = total_len - inner_len;
-        let map = |offset: usize| -> usize {
-            if offset <= span.range.start {
-                offset
-            } else if offset >= span.range.end {
-                offset - shift
-            } else if offset <= span.content_range.start {
-                span.range.start
-            } else if offset >= span.content_range.end {
-                span.range.start + inner_len
-            } else {
-                span.range.start + (offset - span.content_range.start)
-            }
-        };
-        let new_selection = Selection {
-            anchor: map(selection.anchor),
-            head: map(selection.head),
-        };
-        let inner = self.text[span.content_range.clone()].to_owned();
-        self.settle_ime();
-        self.replace_with_selection(span.range.clone(), &inner, new_selection);
-    }
-
-    pub fn toggle_bold(&mut self) {
-        self.toggle_inline(InlineWrap::Bold);
-    }
-
-    pub fn toggle_italic(&mut self) {
-        self.toggle_inline(InlineWrap::Italic);
-    }
-
-    fn toggle_inline(&mut self, wrap: InlineWrap) {
-        let selection = self.buffer.selection();
-        if let Some(span) = self.enclosing_span(selection, wrap) {
-            self.unwrap_span(&span);
-            return;
-        }
-        let sel_range = selection.range();
-        let marker = wrap.marker();
-        let mlen = marker.len();
-
-        if selection.is_collapsed() && mlen > 0 {
-            let head = selection.head;
-            let should_unwrap = match (self.text.get(..head), self.text.get(head..)) {
-                (Some(before), Some(after)) => {
-                    let pair =
-                        head >= mlen && before.ends_with(marker) && after.starts_with(marker);
-                    let italic_ambiguity = wrap == InlineWrap::Italic
-                        && (before.ends_with("**") || after.starts_with("**"));
-                    pair && !italic_ambiguity
-                }
-                _ => false,
-            };
-            if should_unwrap {
-                let new_head = head - mlen;
-                self.settle_ime();
-                self.replace_with_selection(
-                    head - mlen..head + mlen,
-                    "",
-                    Selection::collapsed(new_head),
-                );
-                return;
-            }
-        }
-
-        let selected = self.text[sel_range.clone()].to_owned();
-        let inserted = format!("{marker}{selected}{marker}");
-        let new_selection = if selection.is_collapsed() {
-            Selection::collapsed(sel_range.start + marker.len())
-        } else {
-            let start = sel_range.start + marker.len();
-            Selection {
-                anchor: start,
-                head: start + selected.len(),
-            }
-        };
-        self.settle_ime();
-        self.replace_with_selection(sel_range, &inserted, new_selection);
-    }
-
-    pub fn insert_link(&mut self) {
-        let selection = self.buffer.selection();
-        if let Some(span) = self.enclosing_span(selection, InlineWrap::Link) {
-            self.unwrap_span(&span);
-            return;
-        }
-        let range = selection.range();
-        let label = self.text[range.clone()].to_owned();
-        let url = "https://";
-        let inserted = format!("[{label}]({url})");
-        let url_start = range.start + 1 + label.len() + 2;
-        let url_end = url_start + url.len();
-        self.settle_ime();
-        self.replace_with_selection(
-            range,
-            &inserted,
-            Selection {
-                anchor: url_start,
-                head: url_end,
-            },
-        );
-    }
-
-    fn heading_marker_for_line(
-        &self,
-        line_idx: usize,
-        lr: &Range<ByteOffset>,
-    ) -> Option<Range<ByteOffset>> {
-        self.ast.blocks.iter().find_map(|block| match &block.kind {
-            BlockKind::Heading { marker_range, .. }
-                if marker_range.start >= lr.start
-                    && marker_range.start <= lr.end
-                    && self.buffer.byte_to_line(marker_range.start) == line_idx =>
-            {
-                Some(marker_range.clone())
-            }
-            _ => None,
-        })
-    }
-
-    pub fn set_heading(&mut self, level: u8) {
-        let head = self.buffer.selection().head;
-        let line_idx = self.buffer.byte_to_line(head);
-        let lr = self.buffer.line_range(line_idx);
-        let existing = self.heading_marker_for_line(line_idx, &lr);
-        let replace_range = existing.clone().unwrap_or(lr.start..lr.start);
-        let old_content_start = existing.as_ref().map_or(lr.start, |r| r.end);
-        let marker = format!("{} ", "#".repeat(level.clamp(1, 6) as usize));
-        let content_start_new = replace_range.start + marker.len();
-        let delta = marker.len() as isize - replace_range.len() as isize;
-        let selection = self.buffer.selection();
-        let map = |offset: usize| -> usize {
-            if offset < lr.start {
-                offset
-            } else if offset <= old_content_start {
-                content_start_new
-            } else if offset <= lr.end {
-                content_start_new + (offset - old_content_start)
-            } else {
-                (offset as isize + delta).max(0) as usize
-            }
-        };
-        let new_selection = Selection {
-            anchor: map(selection.anchor),
-            head: map(selection.head),
-        };
-        self.settle_ime();
-        self.replace_with_selection(replace_range, &marker, new_selection);
-    }
-
-    pub fn set_paragraph(&mut self) {
-        let head = self.buffer.selection().head;
-        let line_idx = self.buffer.byte_to_line(head);
-        let lr = self.buffer.line_range(line_idx);
-        let Some(marker) = self.heading_marker_for_line(line_idx, &lr) else {
-            return;
-        };
-        let selection = self.buffer.selection();
-        let old_content_start = marker.end;
-        let content_start_new = marker.start;
-        let delta = -(marker.len() as isize);
-        let map = |offset: usize| -> usize {
-            if offset < lr.start {
-                offset
-            } else if offset <= old_content_start {
-                content_start_new
-            } else if offset <= lr.end {
-                content_start_new + (offset - old_content_start)
-            } else {
-                (offset as isize + delta).max(0) as usize
-            }
-        };
-        let new_selection = Selection {
-            anchor: map(selection.anchor),
-            head: map(selection.head),
-        };
-        self.settle_ime();
-        self.replace_with_selection(marker, "", new_selection);
     }
 
     /// Toggle `[ ]` / `[x]` of the task-list block identified by `block_id`.
@@ -1840,24 +1613,9 @@ impl EditorView {
                 self.state.set_paragraph();
                 self.after_edit(cx);
             }
-            ContextMenuAction::Cut => {
-                if let Some(text) = self.selected_text() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.state.insert_text("");
-                    self.after_edit(cx);
-                }
-            }
-            ContextMenuAction::Copy => {
-                if let Some(text) = self.selected_text() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
-            }
-            ContextMenuAction::Paste => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.state.insert_text(&text);
-                    self.after_edit(cx);
-                }
-            }
+            ContextMenuAction::Cut => self.cut(&Cut, window, cx),
+            ContextMenuAction::Copy => self.copy(&Copy, window, cx),
+            ContextMenuAction::Paste => self.paste(&Paste, window, cx),
             ContextMenuAction::ToggleSourceMode => {
                 self.toggle_source_mode_view(cx);
             }
@@ -1870,6 +1628,27 @@ impl EditorView {
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    fn cut(&mut self, _: &Cut, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.state.insert_text("");
+            self.after_edit(cx);
+        }
+    }
+
+    fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.state.insert_text(&text);
+            self.after_edit(cx);
+        }
     }
 
     fn undo(&mut self, _: &Undo, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2143,6 +1922,45 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::insert_link))
             .on_action(cx.listener(Self::set_heading))
             .on_action(cx.listener(Self::set_paragraph))
+            .on_action(cx.listener(|this, _: &ToggleStrikethrough, _, cx| {
+                this.state.toggle_strikethrough();
+                this.after_edit(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleInlineCode, _, cx| {
+                this.state.toggle_inline_code();
+                this.after_edit(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ClearFormat, _, cx| {
+                this.state.clear_format();
+                this.after_edit(cx);
+            }))
+            .on_action(cx.listener(|this, _: &InsertCodeBlock, _, cx| {
+                this.state.insert_code_block();
+                this.after_edit(cx);
+            }))
+            .on_action(cx.listener(|this, _: &InsertQuote, _, cx| {
+                this.state.insert_quote();
+                this.after_edit(cx);
+            }))
+            .on_action(cx.listener(|this, _: &InsertBulletList, _, cx| {
+                this.state.insert_bullet_list();
+                this.after_edit(cx);
+            }))
+            .on_action(cx.listener(|this, _: &InsertOrderedList, _, cx| {
+                this.state.insert_ordered_list();
+                this.after_edit(cx);
+            }))
+            .on_action(cx.listener(|this, _: &InsertTaskList, _, cx| {
+                this.state.insert_task_list();
+                this.after_edit(cx);
+            }))
+            .on_action(cx.listener(|this, _: &InsertHr, _, cx| {
+                this.state.insert_hr();
+                this.after_edit(cx);
+            }))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::move_left))
             .on_action(cx.listener(Self::move_right))
             .on_action(cx.listener(Self::move_up))

@@ -8,10 +8,22 @@ actions!(
         ToggleSourceMode,
         Undo,
         Redo,
+        Cut,
+        Copy,
+        Paste,
         ToggleBold,
         ToggleItalic,
+        ToggleStrikethrough,
+        ToggleInlineCode,
+        ClearFormat,
         InsertLink,
         SetParagraph,
+        InsertCodeBlock,
+        InsertQuote,
+        InsertBulletList,
+        InsertOrderedList,
+        InsertTaskList,
+        InsertHr,
         MoveLeft,
         MoveRight,
         MoveUp,
@@ -66,19 +78,29 @@ macro_rules! primary_bindings {
             KeyBinding::new(concat!($prefix, "5"), SetHeading { level: 5 }, $ctx),
             KeyBinding::new(concat!($prefix, "6"), SetHeading { level: 6 }, $ctx),
             KeyBinding::new(concat!($prefix, "a"), SelectAll, $ctx),
+            KeyBinding::new(concat!($prefix, "x"), Cut, $ctx),
+            KeyBinding::new(concat!($prefix, "c"), Copy, $ctx),
+            KeyBinding::new(concat!($prefix, "v"), Paste, $ctx),
+            KeyBinding::new(concat!($prefix, "shift-x"), ToggleStrikethrough, $ctx),
+            KeyBinding::new(concat!($prefix, "e"), ToggleInlineCode, $ctx),
+            KeyBinding::new(concat!($prefix, "shift-k"), InsertCodeBlock, $ctx),
         ]
     };
 }
 
 /// Keymap installed by the desktop shell.
 pub fn key_bindings() -> Vec<KeyBinding> {
+    key_bindings_for(cfg!(target_os = "macos"))
+}
+
+fn key_bindings_for(macos: bool) -> Vec<KeyBinding> {
     let ctx = Some(EDITOR_CONTEXT);
-    let mut bindings = if cfg!(target_os = "macos") {
+    let mut bindings = if macos {
         primary_bindings!("cmd-", ctx)
     } else {
         primary_bindings!("ctrl-", ctx)
     };
-    if !cfg!(target_os = "macos") {
+    if !macos {
         // Windows/Linux secondary redo shortcut.
         bindings.push(KeyBinding::new("ctrl-y", Redo, ctx));
     }
@@ -111,11 +133,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keymap_covers_source_toggle_format_and_navigation_shortcuts() {
-        let bindings = key_bindings();
-        // 14 primary-modifier bindings + 15 navigation/edit bindings + 4
-        // immersion/smart-edit bindings (+1 Ctrl+Y redo on Windows/Linux).
-        let expected = if cfg!(target_os = "macos") { 33 } else { 34 };
-        assert_eq!(bindings.len(), expected);
+    fn keymap_counts_and_keystrokes_are_unique_on_both_platform_variants() {
+        use std::collections::HashSet;
+
+        for (macos, expected) in [(true, 39), (false, 40)] {
+            let bindings = key_bindings_for(macos);
+            assert_eq!(bindings.len(), expected);
+            let mut seen = HashSet::new();
+            for binding in &bindings {
+                assert!(
+                    seen.insert(binding.keystrokes()),
+                    "duplicate editor binding: {binding:?}"
+                );
+            }
+        }
     }
 }
