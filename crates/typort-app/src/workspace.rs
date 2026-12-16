@@ -14,7 +14,7 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -33,13 +33,18 @@ use crate::palette::{self, PaletteCommand, PaletteFile, PaletteItem, PaletteMode
 use crate::sidebar::{self, FileViewMode, SidebarFocusHandles, SidebarState, SidebarTab};
 use crate::statusbar::{self, StatsSummary, StatusbarFocusHandles, StatusbarModel};
 use crate::titlebar::{self, TitlebarModel, TitlebarPlatform};
+use crate::updater::{self, CheckOutcome, UpdatePhase};
 use crate::{
-    CommandPalette, DismissOverlay, FileNew, FileOpen, FileSave, FileSaveAs, OpenFind, OpenFolder,
-    OpenReplace, QuickOpen, ToggleSidebar, ToggleTheme, ToggleZenMode, WorkspaceSearch,
+    CheckForUpdates, CommandPalette, DismissOverlay, FileNew, FileOpen, FileSave, FileSaveAs,
+    InstallUpdate, OpenFind, OpenFolder, OpenReplace, QuickOpen, ToggleSidebar, ToggleTheme,
+    ToggleZenMode, WorkspaceSearch,
 };
 
 /// Application name used in OS window titles and menus.
 pub const APP_NAME: &str = "Typort";
+
+/// How long one-shot update feedback (up-to-date / failure) stays visible.
+pub const UPDATE_FEEDBACK_TTL: Duration = Duration::from_millis(6_000);
 
 /// Key context for shell-level shortcuts that must keep working while chrome
 /// controls (status bar buttons, titlebar chip) temporarily own focus. The
@@ -441,6 +446,12 @@ pub struct WorkspaceView {
     notice_generation: u64,
     statusbar_focus: StatusbarFocusHandles,
     titlebar_platform: TitlebarPlatform,
+    /// Online updater phase; its compact badge is rendered in the status bar.
+    update_phase: UpdatePhase,
+    /// Monotonic token so a stale background check cannot overwrite state.
+    update_check_generation: u64,
+    /// Monotonic token for the one-shot feedback fade timer.
+    update_feedback_generation: u64,
 }
 
 impl WorkspaceView {
@@ -502,6 +513,7 @@ impl WorkspaceView {
             source_toggle: cx.focus_handle(),
             theme_toggle: cx.focus_handle(),
             stats_toggle: cx.focus_handle(),
+            update_action: cx.focus_handle(),
         };
 
         let find_focus = FindBarFocusHandles {
@@ -518,7 +530,7 @@ impl WorkspaceView {
         };
         let palette_focus = cx.focus_handle();
 
-        let view = Self {
+        let mut view = Self {
             state,
             editor,
             theme,
@@ -545,9 +557,14 @@ impl WorkspaceView {
             notice_generation: 0,
             statusbar_focus,
             titlebar_platform: TitlebarPlatform::current(),
+            update_phase: UpdatePhase::Idle,
+            update_check_generation: 0,
+            update_feedback_generation: 0,
         };
         view.sync_window_title(window);
         view.focus_editor(window, cx);
+        // One silent background check at startup; failures stay invisible.
+        view.start_update_check(false, window, cx);
         view
     }
 
@@ -974,6 +991,175 @@ impl WorkspaceView {
         self.editor
             .update(cx, |editor, cx| editor.set_theme(theme, cx));
         cx.notify();
+    }
+
+    // ---------------------------------------------------------------------
+    // Online updater: silent startup check, manual check / one-click install
+    // and the compact status-bar badge.
+    // ---------------------------------------------------------------------
+
+    /// Shows one-shot update feedback (up-to-date / failure) and clears it
+    /// after [`UPDATE_FEEDBACK_TTL`] unless a newer action superseded it.
+    fn show_update_feedback(
+        &mut self,
+        phase: UpdatePhase,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_phase = phase;
+        self.update_feedback_generation = self.update_feedback_generation.wrapping_add(1);
+        let generation = self.update_feedback_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(UPDATE_FEEDBACK_TTL).await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.update_feedback_generation == generation && this.update_phase.is_transient()
+                {
+                    this.update_phase = UpdatePhase::Idle;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Queries GitHub Releases off the UI thread. The startup check is silent
+    /// (failures and "up to date" leave the status bar untouched); a manual
+    /// check surfaces checking / up-to-date / failure feedback.
+    fn start_update_check(&mut self, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_phase.is_busy() {
+            return;
+        }
+        let Some(target) = updater::current_target() else {
+            if manual {
+                self.show_update_feedback(
+                    UpdatePhase::Failed("当前平台不支持在线升级".to_owned()),
+                    window,
+                    cx,
+                );
+            }
+            return;
+        };
+        let current = updater::current_version();
+        let url = updater::api_url();
+        let token = updater::github_token();
+        self.update_check_generation = self.update_check_generation.wrapping_add(1);
+        let generation = self.update_check_generation;
+        if manual {
+            // Invalidate any pending feedback fade before entering Checking.
+            self.update_feedback_generation = self.update_feedback_generation.wrapping_add(1);
+            self.update_phase = UpdatePhase::Checking;
+            cx.notify();
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    updater::check_for_update(&current, target, &url, token.as_deref())
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.update_check_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(CheckOutcome::UpToDate { current }) => {
+                        if manual {
+                            this.show_update_feedback(UpdatePhase::UpToDate(current), window, cx);
+                        }
+                    }
+                    Ok(CheckOutcome::Available(candidate)) => {
+                        this.update_phase = UpdatePhase::Available(candidate);
+                        cx.notify();
+                    }
+                    Err(message) => {
+                        if manual {
+                            this.show_update_feedback(UpdatePhase::Failed(message), window, cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Downloads, verifies and swaps in the available update off the UI thread,
+    /// then quits the old process after the replacement was spawned.
+    fn start_update_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_phase.is_busy() {
+            return;
+        }
+        let Some(candidate) = self.update_phase.available().cloned() else {
+            self.show_update_feedback(
+                UpdatePhase::Failed("当前没有可安装的更新".to_owned()),
+                window,
+                cx,
+            );
+            return;
+        };
+        let Ok(current_exe) = std::env::current_exe() else {
+            self.show_update_feedback(
+                UpdatePhase::Failed("无法定位当前可执行文件".to_owned()),
+                window,
+                cx,
+            );
+            return;
+        };
+        let version = candidate.version.clone();
+        let token = updater::github_token();
+        // Ignore results from any check still in flight while installing.
+        self.update_check_generation = self.update_check_generation.wrapping_add(1);
+        self.update_feedback_generation = self.update_feedback_generation.wrapping_add(1);
+        self.update_phase = UpdatePhase::Downloading(version.clone());
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    updater::download_and_install(&candidate, &current_exe, token.as_deref())
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    this.update_phase = UpdatePhase::Installing(version);
+                    cx.notify();
+                    // The replacement binary was spawned; exit the old process.
+                    cx.quit();
+                }
+                Err(message) => {
+                    this.show_update_feedback(UpdatePhase::Failed(message), window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn on_check_for_updates(
+        &mut self,
+        _: &CheckForUpdates,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_update_check(true, window, cx);
+    }
+
+    fn on_install_update(
+        &mut self,
+        _: &InstallUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_update_install(window, cx);
+    }
+
+    fn on_update_badge_clicked(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_update_install(window, cx);
+        self.focus_editor(window, cx);
     }
 
     fn on_file_new(&mut self, _: &FileNew, window: &mut Window, cx: &mut Context<Self>) {
@@ -1717,6 +1903,8 @@ impl WorkspaceView {
             PaletteCommand::OpenFolder => self.open_folder_dialog(window, cx),
             PaletteCommand::FileSave => self.save_current(window, cx),
             PaletteCommand::CopyCrashLogPath => self.copy_crash_log_path(window, cx),
+            PaletteCommand::CheckForUpdates => self.start_update_check(true, window, cx),
+            PaletteCommand::InstallUpdate => self.start_update_install(window, cx),
         }
         cx.notify();
     }
@@ -2075,6 +2263,7 @@ impl Render for WorkspaceView {
                 &self.mode_chip_focus,
             )
         });
+        let update_badge = self.update_phase.badge();
         let statusbar = chrome.statusbar.then(|| {
             statusbar::render_statusbar(
                 &theme,
@@ -2087,12 +2276,14 @@ impl Render for WorkspaceView {
                     error: self.state.error().or(self.state.notice()),
                     focus_mode: self.state.focus_mode(),
                     typewriter_mode: self.state.typewriter_mode(),
+                    update: update_badge.as_ref(),
                 },
                 &self.statusbar_focus,
                 cx.listener(Self::on_toggle_sidebar_clicked),
                 cx.listener(Self::on_toggle_source_clicked),
                 cx.listener(Self::on_toggle_theme_clicked),
                 cx.listener(Self::on_toggle_stats_clicked),
+                cx.listener(Self::on_update_badge_clicked),
             )
         });
         let popover = (chrome.statusbar && self.state.stats_open())
@@ -2164,6 +2355,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_command_palette))
             .on_action(cx.listener(Self::on_toggle_zen_mode))
             .on_action(cx.listener(Self::on_dismiss_overlay))
+            .on_action(cx.listener(Self::on_check_for_updates))
+            .on_action(cx.listener(Self::on_install_update))
             .on_key_down(cx.listener(Self::on_workspace_key_down))
             .when_some(titlebar, |root, titlebar| root.child(titlebar))
             .child(

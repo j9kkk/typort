@@ -15,6 +15,7 @@ mod sidebar;
 mod statusbar;
 mod text_field;
 mod titlebar;
+mod updater;
 mod workspace;
 
 use gpui::{
@@ -40,12 +41,16 @@ actions!(
         QuickOpen,
         CommandPalette,
         ToggleZenMode,
-        DismissOverlay
+        DismissOverlay,
+        CheckForUpdates,
+        InstallUpdate
     ]
 );
 
 fn main() {
     crash_log::install_panic_hook();
+    // Drop the `<exe>.old` backup left by a previous in-place update.
+    updater::cleanup_stale_backup();
     let startup = file_ops::startup_document(std::env::args().skip(1));
 
     gpui_platform::application().run(move |cx: &mut App| {
@@ -244,6 +249,9 @@ fn app_menus() -> Vec<Menu> {
         MenuItem::separator(),
         MenuItem::action("Save", FileSave),
         MenuItem::action("Save As…", FileSaveAs),
+        MenuItem::separator(),
+        MenuItem::action("Check for Updates…", CheckForUpdates),
+        MenuItem::action("Install Update", InstallUpdate),
     ];
     if !cfg!(target_os = "macos") {
         file_items.push(MenuItem::separator());
@@ -388,13 +396,26 @@ mod tests {
         assert_eq!(names, expected_prefix);
 
         let file = menu_named(&menus, "File").expect("File menu");
-        // New, Open, Open Folder, separator, Save, Save As
-        // (+ separator + Quit off macOS).
+        // New, Open, Open Folder, separator, Save, Save As, separator,
+        // Check for Updates…, Install Update (+ separator + Quit off macOS).
         if cfg!(target_os = "macos") {
-            assert_eq!(file.items.len(), 6);
+            assert_eq!(file.items.len(), 9);
         } else {
-            assert_eq!(file.items.len(), 8);
+            assert_eq!(file.items.len(), 11);
         }
+        let file_actions: Vec<&str> = file
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, .. } => Some(name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            file_actions.contains(&"Check for Updates…"),
+            "{file_actions:?}"
+        );
+        assert!(file_actions.contains(&"Install Update"), "{file_actions:?}");
 
         let format = menu_named(&menus, "Format").expect("Format menu");
         // Bold, Italic, Link, separator, Paragraph, Heading 1..=6.
