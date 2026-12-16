@@ -815,8 +815,28 @@ fn files_view(
 ) -> AnyElement {
     let spacing = &theme.spacing;
     let typo = &theme.typography;
-    if state.root.is_none() {
-        return open_folder_guidance(theme, view, focus, SIDEBAR_NO_WORKSPACE_HINT);
+    let mut actions = div()
+        .flex()
+        .items_center()
+        .gap(px(spacing.xxs))
+        .flex_shrink_0()
+        .child(new_file_button(theme, view, &focus.new_file));
+    if state.root.is_some() {
+        let mut modes = div()
+            .flex()
+            .items_center()
+            .gap(px(spacing.xxs))
+            .flex_shrink_0();
+        for mode in FileViewMode::ALL {
+            modes = modes.child(mode_button(
+                theme,
+                mode,
+                state.file_mode == mode,
+                view,
+                focus.mode(mode),
+            ));
+        }
+        actions = actions.child(modes);
     }
 
     let header = div()
@@ -841,48 +861,28 @@ fn files_view(
                 .text_color(hsla(theme.text_secondary))
                 .child(workspace_name(state.root.as_deref())),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(spacing.xxs))
-                .flex_shrink_0()
-                .child(new_file_button(theme, view, &focus.new_file))
-                .child({
-                    let mut modes = div()
-                        .flex()
-                        .items_center()
-                        .gap(px(spacing.xxs))
-                        .flex_shrink_0();
-                    for mode in FileViewMode::ALL {
-                        modes = modes.child(mode_button(
-                            theme,
-                            mode,
-                            state.file_mode == mode,
-                            view,
-                            focus.mode(mode),
-                        ));
-                    }
-                    modes
-                }),
-        );
+        .child(actions);
 
-    let rows = state.file_rows();
-    let body: AnyElement = if rows.is_empty() {
-        empty_text(theme, SIDEBAR_EMPTY_WORKSPACE_HINT)
+    let body: AnyElement = if state.root.is_none() {
+        open_folder_guidance(theme, view, focus, SIDEBAR_NO_WORKSPACE_HINT)
     } else {
-        let mut list = div()
-            .id("sidebar-files-list")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .py(px(spacing.xs));
-        for (index, row) in rows.iter().enumerate() {
-            list = list.child(file_row(theme, state, view, index, row));
+        let rows = state.file_rows();
+        if rows.is_empty() {
+            empty_text(theme, SIDEBAR_EMPTY_WORKSPACE_HINT)
+        } else {
+            let mut list = div()
+                .id("sidebar-files-list")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .py(px(spacing.xs));
+            for (index, row) in rows.iter().enumerate() {
+                list = list.child(file_row(theme, state, view, index, row));
+            }
+            list.into_any_element()
         }
-        list.into_any_element()
     };
 
     div()

@@ -854,6 +854,11 @@ impl WorkspaceView {
     }
 
     fn new_untitled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Replacing the editor cancels any pending autosave; flush a dirty
+        // on-disk buffer first and abort the swap if the write fails.
+        if !self.save_before_switch(window, cx) {
+            return;
+        }
         let theme = self.theme.clone();
         let writing_modes = {
             let editor = self.editor.read(cx);
@@ -946,7 +951,7 @@ impl WorkspaceView {
         };
         let text = self.editor.read(cx).state().text().to_owned();
         let line_ending = self.state.line_ending();
-        match file_ops::save_document(&path, &text, line_ending) {
+        match flush_before_switch(&path, &text, line_ending) {
             Ok(()) => {
                 self.state.mark_saved();
                 self.autosave_timer.cancel();
@@ -955,7 +960,7 @@ impl WorkspaceView {
                 true
             }
             Err(err) => {
-                self.state.set_error(format!("保存失败，已中止切换：{err}"));
+                self.state.set_error(err);
                 cx.notify();
                 false
             }
@@ -2351,6 +2356,15 @@ fn switch_needs_flush(current: Option<&Path>, should_autosave: bool, target: &Pa
     current.is_some_and(|open| open != target) && should_autosave
 }
 
+/// Writes the outgoing dirty document synchronously before any editor swap
+/// (`打开` / `新建` / 内置帮助手册). Errors are returned as user-facing
+/// Chinese text; callers must abort the swap on `Err` so unsaved edits are
+/// never silently dropped.
+fn flush_before_switch(path: &Path, text: &str, line_ending: LineEnding) -> Result<(), String> {
+    file_ops::save_document(path, text, line_ending)
+        .map_err(|err| format!("保存失败，已中止切换：{err}"))
+}
+
 /// Byte offset in the loaded LF-normalised buffer for a workspace search hit.
 /// `search_workspace` reports offsets in raw file bytes (CRLF included), so
 /// resolve via the hit's line index against the editor's own buffer instead.
@@ -2599,6 +2613,27 @@ mod tests {
         // Clean file, or an untitled doc with nothing autosavable, needs none.
         assert!(!switch_needs_flush(Some(current), false, other));
         assert!(!switch_needs_flush(None, false, other));
+    }
+
+    #[test]
+    fn switch_flush_aborts_when_dirty_document_cannot_be_written() {
+        let dir =
+            std::env::temp_dir().join(format!("typort-app-switch-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A directory where the file should live makes the atomic write fail.
+        let blocked = dir.join("blocked.md");
+        std::fs::create_dir(&blocked).unwrap();
+        let err = flush_before_switch(&blocked, "unsaved edit", LineEnding::Lf).unwrap_err();
+        assert!(err.starts_with("保存失败，已中止切换"), "got {err}");
+
+        let ok_path = dir.join("ok.md");
+        flush_before_switch(&ok_path, "第一行\n第二行", LineEnding::CrLf).unwrap();
+        assert_eq!(
+            typort_core::read_file(&ok_path).unwrap().text,
+            "第一行\n第二行"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

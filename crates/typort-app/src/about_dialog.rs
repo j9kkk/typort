@@ -348,7 +348,7 @@ pub fn render_about_dialog(
         .text_color(primary)
         .text_size(px(typo.font_size_ui))
         .font(ui_font(theme, typo.font_weight_regular))
-        .on_mouse_down(MouseButton::Left, |_event, window, _cx| {
+        .on_any_mouse_down(|_event, window, _cx| {
             window.prevent_default();
         })
         .child(header)
@@ -378,12 +378,12 @@ pub fn render_about_dialog(
                 .bottom_0()
                 .left_0()
                 .bg(hsla(theme.overlay))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    view_handler(view, |this, _: &MouseDownEvent, window, cx| {
+                .on_any_mouse_down(view_handler(
+                    view,
+                    |this, _: &MouseDownEvent, window, cx| {
                         this.on_about_backdrop_clicked(window, cx);
-                    }),
-                ),
+                    },
+                )),
         )
         .child(div().relative().mx(px(spacing.lg)).child(panel))
         .into_any_element()

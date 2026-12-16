@@ -6,7 +6,6 @@
 //! Online-update and help/about handlers live here to keep `workspace.rs`
 //! below its source-size budget.
 
-use std::ffi::OsStr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -24,20 +23,6 @@ use crate::{
     CheckForUpdates, ClearRecentFiles, InstallUpdate, OpenLogDir, OpenMarkdownGuide,
     OpenShortcutsGuide, ShowAbout, ShowOutline,
 };
-
-/// Opens `target` (folder path or URL) with the platform's default handler.
-fn open_with_default_app(target: &OsStr) -> bool {
-    let mut command = if cfg!(target_os = "windows") {
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/C", "start", ""]);
-        command
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    command.arg(target).spawn().is_ok()
-}
 
 impl WorkspaceView {
     /// Runs one chosen dropdown command: closes the dropdown, moves focus back
@@ -159,6 +144,12 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Flush a dirty on-disk document first: replacing the editor cancels
+        // any pending autosave, so a failed flush must abort the switch and
+        // keep the original document + error visible.
+        if !self.save_before_switch(window, cx) {
+            return;
+        }
         let theme = self.theme.clone();
         let writing_modes = {
             let editor = self.editor.read(cx);
@@ -222,28 +213,41 @@ impl WorkspaceView {
     }
 
     fn open_log_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dir = crate::crash_log::log_path()
+        let Some(dir) = crate::crash_log::log_path()
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_default();
-        let _ = std::fs::create_dir_all(&dir);
-        let opened = open_with_default_app(dir.as_os_str());
-        let label = if opened {
-            "已打开日志目录"
-        } else {
-            "日志目录"
+            .filter(|dir| !dir.as_os_str().is_empty())
+        else {
+            self.show_transient_notice("无法定位日志目录", window, cx);
+            return;
         };
-        self.show_transient_notice(format!("{label}：{}", dir.display()), window, cx);
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.show_transient_notice(
+                format!("无法创建日志目录 {}：{err}", dir.display()),
+                window,
+                cx,
+            );
+            return;
+        }
+        cx.open_with_system(&dir);
+        self.show_transient_notice(format!("日志目录：{}", dir.display()), window, cx);
     }
 
     pub(super) fn on_show_about(
         &mut self,
         _: &ShowAbout,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.about_info = AboutInfo::current();
         self.about_open = true;
+        // Take over the overlay layer: dismiss the dropdown/palette, then
+        // move focus into the dialog so `Esc`/`DismissOverlay` and `Tab` work
+        // inside `OVERLAY_CONTEXT`.
+        self.palette.close();
+        self.text_marked = None;
+        self.on_menu_bar_event(MenuBarEvent::Dismiss, cx);
+        window.focus(&self.about_focus.close, cx);
         cx.notify();
     }
 
@@ -274,9 +278,12 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let url = self.about_info.repo_url.clone();
-        if !open_with_default_app(OsStr::new(&url)) {
-            self.show_transient_notice(format!("无法打开仓库地址：{url}"), window, cx);
+        if url.trim().is_empty() {
+            self.show_transient_notice("仓库地址为空", window, cx);
+            return;
         }
+        cx.open_url(&url);
+        self.show_transient_notice(format!("正在打开仓库：{url}"), window, cx);
     }
 
     pub(crate) fn on_about_open_log_dir_clicked(

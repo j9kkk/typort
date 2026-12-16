@@ -124,68 +124,9 @@ pub fn render_recent_toml(entries: &[PathBuf]) -> String {
     out
 }
 
-/// Parses the quoted path strings from `text`, deduplicating and truncating to
-/// [`MAX_RECENT_FILES`]. Malformed/unterminated content yields whatever valid
-/// leading entries could be read (empty when nothing parses).
-pub fn parse_recent_toml(text: &str) -> Vec<PathBuf> {
-    let mut entries: Vec<PathBuf> = Vec::new();
-    let mut chars = text.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '"' {
-            continue;
-        }
-        let mut value = String::new();
-        let mut closed = false;
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => {
-                    closed = true;
-                    break;
-                }
-                '\\' => match chars.next() {
-                    Some('\\') => value.push('\\'),
-                    Some('"') => value.push('"'),
-                    Some('n') => value.push('\n'),
-                    Some('r') => value.push('\r'),
-                    Some('t') => value.push('\t'),
-                    Some('u') => {
-                        let mut hex = String::new();
-                        for _ in 0..4 {
-                            if let Some(h) = chars.next() {
-                                hex.push(h);
-                            }
-                        }
-                        if let Ok(code) = u32::from_str_radix(&hex, 16)
-                            && let Some(decoded) = char::from_u32(code)
-                        {
-                            value.push(decoded);
-                        }
-                    }
-                    Some(other) => {
-                        value.push('\\');
-                        value.push(other);
-                    }
-                    None => break,
-                },
-                c => value.push(c),
-            }
-        }
-        if !closed {
-            break;
-        }
-        if value.is_empty() {
-            continue;
-        }
-        let path = PathBuf::from(value);
-        if !entries.contains(&path) {
-            entries.push(path);
-        }
-        if entries.len() >= MAX_RECENT_FILES {
-            break;
-        }
-    }
-    entries
-}
+mod parser;
+
+pub use parser::parse_recent_toml;
 
 /// Display label for one recent entry: its file name, or the full path when
 /// no file name is available.
