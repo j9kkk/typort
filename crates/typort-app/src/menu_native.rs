@@ -90,11 +90,22 @@ fn recent_submenu(recent: &[RecentFile]) -> Menu {
     if recent.is_empty() {
         Menu::new(RECENT_FILES_LABEL).disabled(true)
     } else {
-        let items = recent.iter().map(|file| MenuItem::Action {
-            name: file.label.clone().into(),
-            action: Box::new(OpenRecentFile {
-                path: file.path.clone(),
-            }),
+        let mut items: Vec<MenuItem> = recent
+            .iter()
+            .map(|file| MenuItem::Action {
+                name: file.label.clone().into(),
+                action: Box::new(OpenRecentFile {
+                    path: file.path.clone(),
+                }),
+                os_action: None,
+                checked: false,
+                disabled: false,
+            })
+            .collect();
+        items.push(MenuItem::separator());
+        items.push(MenuItem::Action {
+            name: MenuAction::ClearRecentFiles.label().into(),
+            action: MenuAction::ClearRecentFiles.to_gpui_action(),
             os_action: None,
             checked: false,
             disabled: false,

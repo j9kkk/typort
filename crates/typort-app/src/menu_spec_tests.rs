@@ -258,7 +258,11 @@ fn recent_files_slot_expands_and_dispatches_paths() {
             _ => None,
         })
         .expect("recent files submenu");
-    assert_eq!(visible_labels(submenu), ["a.md", "b.md"]);
+    assert_eq!(visible_labels(submenu), ["a.md", "b.md", "清空最近记录"]);
+    assert!(
+        matches!(submenu[2], MenuRow::Separator),
+        "clear action separated from entries"
+    );
     match &submenu[0] {
         MenuRow::Item(item) => {
             assert!(item.enabled);
@@ -268,6 +272,16 @@ fn recent_files_slot_expands_and_dispatches_paths() {
             );
         }
         other => panic!("unexpected recent row: {other:?}"),
+    }
+    match &submenu[3] {
+        MenuRow::Item(item) => {
+            assert!(item.enabled);
+            assert_eq!(
+                item.command,
+                Some(MenuCommand::Action(MenuAction::ClearRecentFiles))
+            );
+        }
+        other => panic!("unexpected clear row: {other:?}"),
     }
 }
 

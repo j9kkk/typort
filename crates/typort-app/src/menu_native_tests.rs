@@ -119,7 +119,7 @@ fn native_recent_files_submenu_expands_shared_recent_entries() {
         let file = &menus[file_index];
         let recent_menu = recent_submenu(file).expect("recent files submenu");
         assert!(!recent_menu.disabled);
-        assert_eq!(action_labels(recent_menu), ["notes.md"]);
+        assert_eq!(action_labels(recent_menu), ["notes.md", "清空最近记录"]);
     }
     // Empty list -> disabled placeholder submenu.
     for macos in [false, true] {

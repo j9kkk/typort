@@ -194,6 +194,8 @@ pub enum MenuAction {
     OpenLogDir,
     /// 帮助 → 关于 Typort
     ShowAbout,
+    /// 文件 → 最近文件 → 清空最近记录
+    ClearRecentFiles,
 }
 
 impl MenuAction {
@@ -242,6 +244,7 @@ impl MenuAction {
             MenuAction::CheckForUpdates => "检查更新…",
             MenuAction::OpenLogDir => "打开日志目录",
             MenuAction::ShowAbout => "关于 Typort",
+            MenuAction::ClearRecentFiles => "清空最近记录",
         };
         label.to_owned()
     }
@@ -297,6 +300,7 @@ impl MenuAction {
             MenuAction::CheckForUpdates => Box::new(crate::CheckForUpdates),
             MenuAction::OpenLogDir => Box::new(crate::OpenLogDir),
             MenuAction::ShowAbout => Box::new(crate::ShowAbout),
+            MenuAction::ClearRecentFiles => Box::new(crate::ClearRecentFiles),
         }
     }
 }
@@ -515,6 +519,9 @@ pub const RECENT_FILES_LABEL: &str = "最近文件";
 /// Placeholder row shown while there are no recent files.
 pub const RECENT_FILES_EMPTY_LABEL: &str = "（暂无最近文件）";
 
+/// Trailing submenu row that clears the persisted recent-files list.
+pub const RECENT_FILES_CLEAR_LABEL: &str = "清空最近记录";
+
 /// One resolved dropdown row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuRowItem {
@@ -554,7 +561,7 @@ pub fn recent_rows(recent: &[RecentFile]) -> Vec<MenuRow> {
             enabled: false,
         })];
     }
-    recent
+    let mut rows: Vec<MenuRow> = recent
         .iter()
         .map(|file| {
             MenuRow::Item(MenuRowItem {
@@ -564,7 +571,15 @@ pub fn recent_rows(recent: &[RecentFile]) -> Vec<MenuRow> {
                 enabled: true,
             })
         })
-        .collect()
+        .collect();
+    rows.push(MenuRow::Separator);
+    rows.push(MenuRow::Item(MenuRowItem {
+        label: RECENT_FILES_CLEAR_LABEL.to_owned(),
+        command: Some(MenuCommand::Action(MenuAction::ClearRecentFiles)),
+        shortcut: None,
+        enabled: true,
+    }));
+    rows
 }
 
 /// Resolves one top-level menu into renderable rows for `platform`.
@@ -590,7 +605,12 @@ pub fn rows_for(top: TopMenu, recent: &[RecentFile], platform: ShortcutPlatform)
 
 /// Native GPUI system menus (macOS) generated from the single spec source.
 pub fn to_gpui_menus() -> Vec<Menu> {
-    crate::menu_native::to_gpui_menus(&[])
+    to_gpui_menus_with(&[])
+}
+
+/// Native GPUI system menus populated with the current recent-files list.
+pub fn to_gpui_menus_with(recent: &[RecentFile]) -> Vec<Menu> {
+    crate::menu_native::to_gpui_menus(recent)
 }
 
 #[cfg(test)]
