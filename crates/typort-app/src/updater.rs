@@ -339,29 +339,6 @@ pub enum UpdatePhase {
     Failed(String),
 }
 
-/// Visual category of the compact status-bar update badge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpdateBadgeKind {
-    Action,
-    Busy,
-    Info,
-    Error,
-}
-
-/// Compact status-bar badge text + interaction category.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateBadge {
-    pub label: String,
-    pub kind: UpdateBadgeKind,
-}
-
-impl UpdateBadge {
-    /// Whether clicking the badge triggers the one-click install.
-    pub fn is_actionable(&self) -> bool {
-        self.kind == UpdateBadgeKind::Action
-    }
-}
-
 impl UpdatePhase {
     /// A check / download / install is in flight; new requests are ignored.
     pub fn is_busy(&self) -> bool {
@@ -381,37 +358,6 @@ impl UpdatePhase {
         match self {
             Self::Available(candidate) => Some(candidate),
             _ => None,
-        }
-    }
-
-    /// Compact status-bar badge; `None` while idle (no permanent button).
-    pub fn badge(&self) -> Option<UpdateBadge> {
-        match self {
-            Self::Idle => None,
-            Self::Checking => Some(UpdateBadge {
-                label: "检查更新…".to_owned(),
-                kind: UpdateBadgeKind::Busy,
-            }),
-            Self::UpToDate(version) => Some(UpdateBadge {
-                label: format!("已是最新版本 v{version}"),
-                kind: UpdateBadgeKind::Info,
-            }),
-            Self::Available(candidate) => Some(UpdateBadge {
-                label: format!("发现新版本 v{} · 立即升级", candidate.version),
-                kind: UpdateBadgeKind::Action,
-            }),
-            Self::Downloading(version) => Some(UpdateBadge {
-                label: format!("正在下载更新 v{version}…"),
-                kind: UpdateBadgeKind::Busy,
-            }),
-            Self::Installing(version) => Some(UpdateBadge {
-                label: format!("正在安装更新 v{version}…"),
-                kind: UpdateBadgeKind::Busy,
-            }),
-            Self::Failed(message) => Some(UpdateBadge {
-                label: format!("更新失败：{message}"),
-                kind: UpdateBadgeKind::Error,
-            }),
         }
     }
 }

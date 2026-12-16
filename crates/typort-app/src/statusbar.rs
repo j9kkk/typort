@@ -16,7 +16,7 @@ use gpui::{
 use typort_core::{DocumentStats, document_stats};
 use typort_theme::{Color, ThemeMode, ThemeTokens};
 
-use crate::updater::{UpdateBadge, UpdateBadgeKind};
+use crate::updater::UpdatePhase;
 
 /// Label of the sidebar toggle on the left of the status bar.
 pub const SIDEBAR_TOGGLE_LABEL: &str = "☰";
@@ -106,6 +106,95 @@ pub const fn theme_toggle_label(mode: ThemeMode) -> &'static str {
     }
 }
 
+/// Visual category of the persistent status-bar version / update control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateControlKind {
+    /// Idle: the chip shows the running version (`v0.1.1`).
+    Version,
+    /// Checking / downloading / installing in progress.
+    Busy,
+    /// Up-to-date feedback.
+    Info,
+    /// A newer release is available for one-click install (highlighted).
+    Action,
+    /// Update check/install failed; clicking retries.
+    Error,
+}
+
+/// What clicking the persistent version / update chip does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateControlAction {
+    /// Trigger `CheckForUpdates` (idle / up-to-date / retry).
+    Check,
+    /// Start the one-click download + install + restart.
+    Install,
+    /// Busy; the notice is not clickable.
+    None,
+}
+
+/// Pure render model of the always-visible version/update chip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateControl {
+    /// Visible label text.
+    pub label: String,
+    /// Visual category (drives colors/highlight).
+    pub kind: UpdateControlKind,
+    /// Click action.
+    pub action: UpdateControlAction,
+    /// Whether the chip is highlighted as the primary action.
+    pub highlighted: bool,
+}
+
+/// Builds the always-visible version/update chip model from the updater phase.
+/// Idle renders the current version instead of hiding; available updates are
+/// highlighted for one-click install; failures stay clickable as retry.
+pub fn update_control(phase: &UpdatePhase, current_version: &str) -> UpdateControl {
+    match phase {
+        UpdatePhase::Idle => UpdateControl {
+            label: format!("v{current_version}"),
+            kind: UpdateControlKind::Version,
+            action: UpdateControlAction::Check,
+            highlighted: false,
+        },
+        UpdatePhase::Checking => UpdateControl {
+            label: "检查更新…".to_owned(),
+            kind: UpdateControlKind::Busy,
+            action: UpdateControlAction::None,
+            highlighted: false,
+        },
+        UpdatePhase::UpToDate(version) => UpdateControl {
+            label: format!("已是最新版本 v{version}"),
+            kind: UpdateControlKind::Info,
+            action: UpdateControlAction::Check,
+            highlighted: false,
+        },
+        UpdatePhase::Available(candidate) => UpdateControl {
+            label: format!("发现新版本 v{} · 立即升级", candidate.version),
+            kind: UpdateControlKind::Action,
+            action: UpdateControlAction::Install,
+            highlighted: true,
+        },
+        UpdatePhase::Downloading(version) => UpdateControl {
+            label: format!("正在下载更新 v{version}…"),
+            kind: UpdateControlKind::Busy,
+            action: UpdateControlAction::None,
+            highlighted: false,
+        },
+        UpdatePhase::Installing(version) => UpdateControl {
+            label: format!("正在安装更新 v{version}…"),
+            kind: UpdateControlKind::Busy,
+            action: UpdateControlAction::None,
+            highlighted: false,
+        },
+        UpdatePhase::Failed(message) => UpdateControl {
+            label: format!("更新失败：{message} · 重试"),
+            kind: UpdateControlKind::Error,
+            action: UpdateControlAction::Check,
+            highlighted: false,
+        },
+    }
+}
+
 /// Focus handles for the status-bar controls so the shared focus-ring
 /// tokens apply uniformly.
 #[derive(Debug, Clone)]
@@ -118,7 +207,7 @@ pub struct StatusbarFocusHandles {
     pub theme_toggle: FocusHandle,
     /// Word-count button opening the details popover.
     pub stats_toggle: FocusHandle,
-    /// One-click update button (only rendered while an update is offered).
+    /// Always-visible version / update chip (check / install / retry).
     pub update_action: FocusHandle,
 }
 
@@ -141,8 +230,10 @@ pub struct StatusbarModel<'a> {
     pub focus_mode: bool,
     /// Typewriter mode is active (mirrored from the editor).
     pub typewriter_mode: bool,
-    /// Compact update badge; `None` while the updater is idle.
-    pub update: Option<&'a UpdateBadge>,
+    /// Running app version shown on the idle chip (`0.1.1`, rendered `v0.1.1`).
+    pub version: &'a str,
+    /// Current online-updater phase (never hidden: idle shows the version).
+    pub update: &'a UpdatePhase,
 }
 
 fn hsla(color: Color) -> Hsla {
@@ -215,15 +306,11 @@ fn status_button(
         .child(label)
 }
 
-/// Non-interactive update feedback pill (checking / up-to-date / downloading /
-/// installing / failure). Uses the shared status-bar height, border and type
-/// tokens so it matches the neighbouring buttons without a new variant.
-fn update_notice(theme: &ThemeTokens, badge: &UpdateBadge) -> Stateful<Div> {
+/// Non-interactive update feedback pill (checking / downloading /
+/// installing). Uses the shared status-bar height, border and type tokens so
+/// it matches the neighbouring buttons without a new variant.
+fn update_notice(theme: &ThemeTokens, control: &UpdateControl) -> Stateful<Div> {
     let typo = &theme.typography;
-    let (text, border) = match badge.kind {
-        UpdateBadgeKind::Error => (hsla(theme.danger), hsla(theme.danger)),
-        _ => (hsla(theme.text_secondary), hsla(theme.border)),
-    };
     div()
         .id("status-update-notice")
         .flex()
@@ -232,16 +319,83 @@ fn update_notice(theme: &ThemeTokens, badge: &UpdateBadge) -> Stateful<Div> {
         .max_w(px(280.0))
         .px(px(theme.spacing.sm))
         .border(px(theme.border_width))
-        .border_color(border)
+        .border_color(hsla(theme.border))
         .rounded(px(theme.radius_control))
         .bg(hsla(theme.statusbar_bg))
-        .text_color(text)
+        .text_color(hsla(theme.text_secondary))
         .text_size(px(typo.font_size_caption))
         .font(ui_font(theme, typo.font_weight_medium))
         .overflow_hidden()
         .whitespace_nowrap()
         .text_ellipsis()
-        .child(badge.label.clone())
+        .child(control.label.clone())
+}
+
+/// Interactive version / update chip: idle version, up-to-date re-check,
+/// highlighted one-click install, or error retry.
+fn update_control_button(
+    theme: &ThemeTokens,
+    control: &UpdateControl,
+    focus: &FocusHandle,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let typo = &theme.typography;
+    let spacing = &theme.spacing;
+    let focus_ring = hsla(theme.focus_ring);
+    let focus_width = theme.focus_ring_width;
+    let (idle_bg, idle_text, border) = match control.kind {
+        UpdateControlKind::Action => (
+            hsla(theme.accent_subtle),
+            hsla(theme.accent),
+            hsla(theme.accent),
+        ),
+        UpdateControlKind::Error => (
+            hsla(theme.statusbar_bg),
+            hsla(theme.danger),
+            hsla(theme.danger),
+        ),
+        _ => (
+            hsla(theme.statusbar_bg),
+            hsla(theme.text_secondary),
+            hsla(theme.border),
+        ),
+    };
+    let hover_bg = hsla(theme.bg_hover);
+    let active_bg = hsla(theme.bg_active);
+    let hover_text = hsla(theme.text_primary);
+    let font_weight = if control.highlighted {
+        typo.font_weight_semibold
+    } else {
+        typo.font_weight_medium
+    };
+
+    div()
+        .id("status-update-action")
+        .track_focus(focus)
+        .focus(move |style| style.border(px(focus_width)).border_color(focus_ring))
+        .on_mouse_down(MouseButton::Left, |_event, window, _cx| {
+            window.prevent_default();
+        })
+        .flex()
+        .items_center()
+        .h(px(spacing.statusbar_height - spacing.xs))
+        .max_w(px(300.0))
+        .px(px(spacing.sm))
+        .border(px(theme.border_width))
+        .border_color(border)
+        .rounded(px(theme.radius_control))
+        .bg(idle_bg)
+        .text_color(idle_text)
+        .text_size(px(typo.font_size_caption))
+        .font(ui_font(theme, font_weight))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover_bg).text_color(hover_text))
+        .active(move |style| style.bg(active_bg))
+        .on_click(on_click)
+        .child(control.label.clone())
 }
 
 /// Renders the minimal status bar.
@@ -309,21 +463,14 @@ where
             .child(label)
     });
 
-    let update_badge = model.update.map(|badge| {
-        if badge.is_actionable() {
-            status_button(
-                theme,
-                "status-update-action",
-                SharedString::from(badge.label.clone()),
-                &focus.update_action,
-                true,
-                on_update_action,
-            )
-            .into_any_element()
-        } else {
-            update_notice(theme, badge).into_any_element()
+    let control = update_control(model.update, model.version);
+    let update_chip = match control.action {
+        UpdateControlAction::None => update_notice(theme, &control).into_any_element(),
+        UpdateControlAction::Check | UpdateControlAction::Install => {
+            update_control_button(theme, &control, &focus.update_action, on_update_action)
+                .into_any_element()
         }
-    });
+    };
 
     let right = div()
         .flex()
@@ -331,7 +478,7 @@ where
         .gap(px(spacing.xs))
         .flex_shrink_0()
         .when_some(writing_badge, |row, badge| row.child(badge))
-        .when_some(update_badge, |row, badge| row.child(badge))
+        .child(update_chip)
         .child(status_button(
             theme,
             "status-toggle-stats",
@@ -494,5 +641,70 @@ mod tests {
             theme_toggle_label(ThemeMode::Light),
             theme_toggle_label(ThemeMode::Dark)
         );
+    }
+
+    #[test]
+    fn idle_statusbar_chip_shows_current_version_and_checks_on_click() {
+        let control = update_control(&UpdatePhase::Idle, "0.1.1");
+        assert_eq!(control.label, "v0.1.1");
+        assert_eq!(control.kind, UpdateControlKind::Version);
+        assert_eq!(control.action, UpdateControlAction::Check);
+        assert!(!control.highlighted);
+    }
+
+    #[test]
+    fn available_update_chip_is_highlighted_one_click_install() {
+        use crate::updater::UpdateCandidate;
+
+        let candidate = UpdateCandidate {
+            version: semver::Version::new(0, 2, 0),
+            tag: "v0.2.0".to_owned(),
+            asset_name: "typort-linux-x64.tar.gz".to_owned(),
+            asset_url: "https://example.test/typort-linux-x64.tar.gz".to_owned(),
+            checksums_url: None,
+        };
+        let control = update_control(&UpdatePhase::Available(candidate), "0.1.1");
+        assert_eq!(control.kind, UpdateControlKind::Action);
+        assert_eq!(control.action, UpdateControlAction::Install);
+        assert!(control.highlighted);
+        assert!(control.label.contains("发现新版本 v0.2.0"));
+        assert!(control.label.contains("立即升级"));
+    }
+
+    #[test]
+    fn busy_up_to_date_and_failed_chips_are_visible_with_expected_actions() {
+        let checking = update_control(&UpdatePhase::Checking, "0.1.1");
+        assert_eq!(checking.label, "检查更新…");
+        assert_eq!(checking.kind, UpdateControlKind::Busy);
+        assert_eq!(checking.action, UpdateControlAction::None);
+
+        let downloading = update_control(
+            &UpdatePhase::Downloading(semver::Version::new(0, 2, 0)),
+            "0.1.1",
+        );
+        assert!(downloading.label.contains("正在下载更新 v0.2.0"));
+        assert_eq!(downloading.action, UpdateControlAction::None);
+
+        let installing = update_control(
+            &UpdatePhase::Installing(semver::Version::new(0, 2, 0)),
+            "0.1.1",
+        );
+        assert!(installing.label.contains("正在安装更新 v0.2.0"));
+        assert_eq!(installing.action, UpdateControlAction::None);
+
+        let up_to_date = update_control(
+            &UpdatePhase::UpToDate(semver::Version::new(0, 1, 1)),
+            "0.1.1",
+        );
+        assert_eq!(up_to_date.label, "已是最新版本 v0.1.1");
+        assert_eq!(up_to_date.kind, UpdateControlKind::Info);
+        assert_eq!(up_to_date.action, UpdateControlAction::Check);
+
+        let failed = update_control(&UpdatePhase::Failed("超时".to_owned()), "0.1.1");
+        assert!(failed.label.contains("更新失败：超时"));
+        assert!(failed.label.contains("重试"));
+        assert_eq!(failed.kind, UpdateControlKind::Error);
+        assert_eq!(failed.action, UpdateControlAction::Check);
+        assert!(!failed.highlighted);
     }
 }

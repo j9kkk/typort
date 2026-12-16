@@ -51,6 +51,8 @@ pub const SIDEBAR_FLAT_MODE_LABEL: &str = "文章列表";
 
 /// Button label for the empty-workspace guidance.
 pub const SIDEBAR_OPEN_FOLDER_LABEL: &str = "打开文件夹";
+/// Compact "new file" action in the Files header.
+pub const SIDEBAR_NEW_FILE_LABEL: &str = "＋新建";
 /// Empty-state hints.
 pub const SIDEBAR_NO_WORKSPACE_HINT: &str = "尚未打开文件夹";
 pub const SIDEBAR_EMPTY_WORKSPACE_HINT: &str = "该文件夹内没有 Markdown 文件";
@@ -572,6 +574,8 @@ pub struct SidebarFocusHandles {
     pub tree_mode: FocusHandle,
     /// `文章列表` mode button.
     pub flat_mode: FocusHandle,
+    /// Compact `＋新建` button in the Files header.
+    pub new_file: FocusHandle,
     /// `Aa` case-sensitivity toggle.
     pub case_toggle: FocusHandle,
     /// Workspace search text field.
@@ -811,8 +815,28 @@ fn files_view(
 ) -> AnyElement {
     let spacing = &theme.spacing;
     let typo = &theme.typography;
-    if state.root.is_none() {
-        return open_folder_guidance(theme, view, focus, SIDEBAR_NO_WORKSPACE_HINT);
+    let mut actions = div()
+        .flex()
+        .items_center()
+        .gap(px(spacing.xxs))
+        .flex_shrink_0()
+        .child(new_file_button(theme, view, &focus.new_file));
+    if state.root.is_some() {
+        let mut modes = div()
+            .flex()
+            .items_center()
+            .gap(px(spacing.xxs))
+            .flex_shrink_0();
+        for mode in FileViewMode::ALL {
+            modes = modes.child(mode_button(
+                theme,
+                mode,
+                state.file_mode == mode,
+                view,
+                focus.mode(mode),
+            ));
+        }
+        actions = actions.child(modes);
     }
 
     let header = div()
@@ -837,40 +861,28 @@ fn files_view(
                 .text_color(hsla(theme.text_secondary))
                 .child(workspace_name(state.root.as_deref())),
         )
-        .child({
-            let mut modes = div()
-                .flex()
-                .items_center()
-                .gap(px(spacing.xxs))
-                .flex_shrink_0();
-            for mode in FileViewMode::ALL {
-                modes = modes.child(mode_button(
-                    theme,
-                    mode,
-                    state.file_mode == mode,
-                    view,
-                    focus.mode(mode),
-                ));
-            }
-            modes
-        });
+        .child(actions);
 
-    let rows = state.file_rows();
-    let body: AnyElement = if rows.is_empty() {
-        empty_text(theme, SIDEBAR_EMPTY_WORKSPACE_HINT)
+    let body: AnyElement = if state.root.is_none() {
+        open_folder_guidance(theme, view, focus, SIDEBAR_NO_WORKSPACE_HINT)
     } else {
-        let mut list = div()
-            .id("sidebar-files-list")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .py(px(spacing.xs));
-        for (index, row) in rows.iter().enumerate() {
-            list = list.child(file_row(theme, state, view, index, row));
+        let rows = state.file_rows();
+        if rows.is_empty() {
+            empty_text(theme, SIDEBAR_EMPTY_WORKSPACE_HINT)
+        } else {
+            let mut list = div()
+                .id("sidebar-files-list")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .py(px(spacing.xs));
+            for (index, row) in rows.iter().enumerate() {
+                list = list.child(file_row(theme, state, view, index, row));
+            }
+            list.into_any_element()
         }
-        list.into_any_element()
     };
 
     div()
@@ -883,12 +895,14 @@ fn files_view(
         .into_any_element()
 }
 
-fn mode_button(
+fn header_chip(
     theme: &ThemeTokens,
-    mode: FileViewMode,
+    id: ElementId,
+    label: &'static str,
     active: bool,
     view: &Entity<WorkspaceView>,
     focus: &FocusHandle,
+    on_click: impl Fn(&mut WorkspaceView, &mut Window, &mut Context<WorkspaceView>) + 'static,
 ) -> Stateful<Div> {
     let typo = &theme.typography;
     let spacing = &theme.spacing;
@@ -906,7 +920,6 @@ fn mode_button(
     } else {
         theme.text_secondary
     });
-    let hover_text = hsla(theme.text_primary);
     let border = hsla(if active {
         theme.accent
     } else {
@@ -914,7 +927,7 @@ fn mode_button(
     });
 
     div()
-        .id(mode.element_id())
+        .id(id)
         .track_focus(focus)
         .focus(move |style| style.border(px(focus_width)).border_color(focus_ring))
         .on_mouse_down(MouseButton::Left, |_event, window, _cx| {
@@ -923,6 +936,7 @@ fn mode_button(
         .flex()
         .items_center()
         .justify_center()
+        .flex_shrink_0()
         .h(px(spacing.xl))
         .px(px(spacing.xs))
         .border(px(theme.border_width))
@@ -933,15 +947,50 @@ fn mode_button(
         .text_size(px(typo.font_size_caption))
         .font(ui_font(theme, typo.font_weight_medium))
         .cursor_pointer()
-        .hover(move |style| style.bg(hover_bg).text_color(hover_text))
+        .hover(move |style| style.bg(hover_bg).text_color(hsla(theme.text_primary)))
         .active(move |style| style.bg(active_bg))
         .on_click(view_handler(
             view,
-            move |this, _: &ClickEvent, _window, cx| {
-                this.on_sidebar_file_mode_selected(mode, cx);
+            move |this, _: &ClickEvent, window, cx| {
+                on_click(this, window, cx);
             },
         ))
-        .child(mode.label())
+        .child(label)
+}
+
+/// Compact Files-header button that creates a fresh untitled document.
+fn new_file_button(
+    theme: &ThemeTokens,
+    view: &Entity<WorkspaceView>,
+    focus: &FocusHandle,
+) -> Stateful<Div> {
+    header_chip(
+        theme,
+        ElementId::Name("sidebar-new-file".into()),
+        SIDEBAR_NEW_FILE_LABEL,
+        false,
+        view,
+        focus,
+        |this, window, cx| this.on_sidebar_file_new(window, cx),
+    )
+}
+
+fn mode_button(
+    theme: &ThemeTokens,
+    mode: FileViewMode,
+    active: bool,
+    view: &Entity<WorkspaceView>,
+    focus: &FocusHandle,
+) -> Stateful<Div> {
+    header_chip(
+        theme,
+        mode.element_id().into(),
+        mode.label(),
+        active,
+        view,
+        focus,
+        move |this, _window, cx| this.on_sidebar_file_mode_selected(mode, cx),
+    )
 }
 
 fn file_row(

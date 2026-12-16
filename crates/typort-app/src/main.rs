@@ -7,14 +7,17 @@
 //! line. The editor-local shortcuts (`Mod+/` source toggle, undo/redo,
 //! `Mod+B/I/K/1..6/0`) come from [`typort_editor::key_bindings`].
 
+mod about_dialog;
 mod crash_log;
 mod file_ops;
 mod find_bar;
+mod help_docs;
 mod menu_bar;
 mod menu_native;
 mod menu_route;
 mod menu_spec;
 mod palette;
+mod recent_files;
 mod sidebar;
 mod statusbar;
 mod text_field;
@@ -52,7 +55,8 @@ actions!(
         OpenShortcutsGuide,
         OpenLogDir,
         ShowAbout,
-        ShowOutline
+        ShowOutline,
+        ClearRecentFiles
     ]
 );
 

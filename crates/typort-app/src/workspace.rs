@@ -27,18 +27,19 @@ use typort_core::{FileDocument, LineEnding, TextBuffer};
 use typort_editor::{EditorEvent, EditorState, EditorView, ToggleSourceMode, ViewMode};
 use typort_theme::{Color, ThemeMode, ThemeTokens};
 
+use crate::about_dialog::{self, AboutDialogFocusHandles, AboutInfo};
 use crate::file_ops::{self, AutoSaveTimer, StartupDocument};
 use crate::find_bar::{self, FindBarFocusHandles, FindBarState};
 use crate::menu_bar::{self, MenuBarEvent, MenuBarState};
 use crate::palette::{self, PaletteCommand, PaletteFile, PaletteItem, PaletteMode, PaletteState};
+use crate::recent_files::RecentFiles;
 use crate::sidebar::{self, FileViewMode, SidebarFocusHandles, SidebarState, SidebarTab};
 use crate::statusbar::{self, StatsSummary, StatusbarFocusHandles, StatusbarModel};
 use crate::titlebar::{self, TitlebarModel, TitlebarPlatform};
-use crate::updater::{self, CheckOutcome, UpdatePhase};
+use crate::updater::UpdatePhase;
 use crate::{
-    CheckForUpdates, CommandPalette, DismissOverlay, FileNew, FileOpen, FileSave, FileSaveAs,
-    InstallUpdate, OpenFind, OpenFolder, OpenReplace, QuickOpen, ToggleSidebar, ToggleTheme,
-    ToggleZenMode, WorkspaceSearch,
+    CommandPalette, DismissOverlay, FileNew, FileOpen, FileSave, FileSaveAs, OpenFind, OpenFolder,
+    OpenReplace, QuickOpen, ToggleSidebar, ToggleTheme, ToggleZenMode, WorkspaceSearch,
 };
 
 #[path = "workspace_menu.rs"]
@@ -237,6 +238,24 @@ impl WorkspaceState {
         self.display_name = display_name_or_default(self.path.as_deref());
         self.dirty = false;
         self.error = None;
+    }
+
+    /// Binds a built-in virtual help document: no disk path (so `保存` routes
+    /// through `另存为`), display name stays visible in the titlebar, and
+    /// theme / Zen writing-mode overlays are preserved like other swaps.
+    pub fn set_builtin(&mut self, display_name: impl Into<String>) {
+        let theme_mode = self.theme_mode;
+        let zen_mode = self.zen_mode;
+        let focus_mode = self.focus_mode;
+        let typewriter_mode = self.typewriter_mode;
+        *self = Self::new_untitled();
+        self.theme_mode = theme_mode;
+        self.zen_mode = zen_mode;
+        if zen_mode {
+            self.focus_mode = focus_mode;
+            self.typewriter_mode = typewriter_mode;
+        }
+        self.display_name = display_name.into();
     }
 
     /// Resets to a blank untitled document (File → New) while keeping the
@@ -451,12 +470,20 @@ pub struct WorkspaceView {
     notice_generation: u64,
     statusbar_focus: StatusbarFocusHandles,
     titlebar_platform: TitlebarPlatform,
-    /// Online updater phase; its compact badge is rendered in the status bar.
+    /// Online updater phase; its persistent chip is rendered in the status bar.
     update_phase: UpdatePhase,
     /// Monotonic token so a stale background check cannot overwrite state.
     update_check_generation: u64,
     /// Monotonic token for the one-shot feedback fade timer.
     update_feedback_generation: u64,
+    /// Persisted "文件 → 最近文件" list (also mirrored into native menus).
+    recent_files: RecentFiles,
+    /// Whether the "关于 Typort" modal is open.
+    about_open: bool,
+    /// Static facts shown in the about modal.
+    about_info: AboutInfo,
+    /// Focus handles for the about modal controls.
+    about_focus: AboutDialogFocusHandles,
 }
 
 impl WorkspaceView {
@@ -472,8 +499,13 @@ impl WorkspaceView {
             Some(path) => WorkspaceState::from_loaded(path.clone(), document.line_ending),
             None => WorkspaceState::new_untitled(),
         };
+        let load_ok = error.is_none();
         if let Some(error) = error {
             state.set_error(error);
+        }
+        let mut recent_files = RecentFiles::load_default();
+        if load_ok && let Some(path) = &path {
+            recent_files.record(path.clone());
         }
 
         let editor = Self::make_editor(&document.text, &theme, window, cx);
@@ -510,6 +542,7 @@ impl WorkspaceView {
             open_folder: cx.focus_handle(),
             tree_mode: cx.focus_handle(),
             flat_mode: cx.focus_handle(),
+            new_file: cx.focus_handle(),
             case_toggle: cx.focus_handle(),
             search_input: cx.focus_handle(),
         };
@@ -566,7 +599,12 @@ impl WorkspaceView {
             update_phase: UpdatePhase::Idle,
             update_check_generation: 0,
             update_feedback_generation: 0,
+            recent_files,
+            about_open: false,
+            about_info: AboutInfo::current(),
+            about_focus: AboutDialogFocusHandles::new(cx),
         };
+        view.sync_native_menus(cx);
         view.sync_window_title(window);
         view.focus_editor(window, cx);
         // One silent background check at startup; failures stay invisible.
@@ -816,6 +854,11 @@ impl WorkspaceView {
     }
 
     fn new_untitled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Replacing the editor cancels any pending autosave; flush a dirty
+        // on-disk buffer first and abort the swap if the write fails.
+        if !self.save_before_switch(window, cx) {
+            return;
+        }
         let theme = self.theme.clone();
         let writing_modes = {
             let editor = self.editor.read(cx);
@@ -884,6 +927,7 @@ impl WorkspaceView {
         }
         match file_ops::read_document(&path) {
             Ok(document) => {
+                self.remember_recent_file(&path, cx);
                 self.replace_with_document(path, document, window, cx);
                 true
             }
@@ -907,7 +951,7 @@ impl WorkspaceView {
         };
         let text = self.editor.read(cx).state().text().to_owned();
         let line_ending = self.state.line_ending();
-        match file_ops::save_document(&path, &text, line_ending) {
+        match flush_before_switch(&path, &text, line_ending) {
             Ok(()) => {
                 self.state.mark_saved();
                 self.autosave_timer.cancel();
@@ -916,7 +960,7 @@ impl WorkspaceView {
                 true
             }
             Err(err) => {
-                self.state.set_error(format!("保存失败，已中止切换：{err}"));
+                self.state.set_error(err);
                 cx.notify();
                 false
             }
@@ -946,8 +990,9 @@ impl WorkspaceView {
                 if self.state.path() == Some(path.as_path()) {
                     self.state.mark_saved();
                 } else {
-                    self.state.associate_path(path);
+                    self.state.associate_path(path.clone());
                 }
+                self.remember_recent_file(&path, cx);
                 self.cancel_autosave();
                 self.sync_window_title(window);
             }
@@ -981,175 +1026,6 @@ impl WorkspaceView {
         self.editor
             .update(cx, |editor, cx| editor.set_theme(theme, cx));
         cx.notify();
-    }
-
-    // ---------------------------------------------------------------------
-    // Online updater: silent startup check, manual check / one-click install
-    // and the compact status-bar badge.
-    // ---------------------------------------------------------------------
-
-    /// Shows one-shot update feedback (up-to-date / failure) and clears it
-    /// after [`UPDATE_FEEDBACK_TTL`] unless a newer action superseded it.
-    fn show_update_feedback(
-        &mut self,
-        phase: UpdatePhase,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.update_phase = phase;
-        self.update_feedback_generation = self.update_feedback_generation.wrapping_add(1);
-        let generation = self.update_feedback_generation;
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(UPDATE_FEEDBACK_TTL).await;
-            let _ = this.update_in(cx, |this, _window, cx| {
-                if this.update_feedback_generation == generation && this.update_phase.is_transient()
-                {
-                    this.update_phase = UpdatePhase::Idle;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Queries GitHub Releases off the UI thread. The startup check is silent
-    /// (failures and "up to date" leave the status bar untouched); a manual
-    /// check surfaces checking / up-to-date / failure feedback.
-    fn start_update_check(&mut self, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_phase.is_busy() {
-            return;
-        }
-        let Some(target) = updater::current_target() else {
-            if manual {
-                self.show_update_feedback(
-                    UpdatePhase::Failed("当前平台不支持在线升级".to_owned()),
-                    window,
-                    cx,
-                );
-            }
-            return;
-        };
-        let current = updater::current_version();
-        let url = updater::api_url();
-        let token = updater::github_token();
-        self.update_check_generation = self.update_check_generation.wrapping_add(1);
-        let generation = self.update_check_generation;
-        if manual {
-            // Invalidate any pending feedback fade before entering Checking.
-            self.update_feedback_generation = self.update_feedback_generation.wrapping_add(1);
-            self.update_phase = UpdatePhase::Checking;
-            cx.notify();
-        }
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    updater::check_for_update(&current, target, &url, token.as_deref())
-                })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.update_check_generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(CheckOutcome::UpToDate { current }) => {
-                        if manual {
-                            this.show_update_feedback(UpdatePhase::UpToDate(current), window, cx);
-                        }
-                    }
-                    Ok(CheckOutcome::Available(candidate)) => {
-                        this.update_phase = UpdatePhase::Available(candidate);
-                        cx.notify();
-                    }
-                    Err(message) => {
-                        if manual {
-                            this.show_update_feedback(UpdatePhase::Failed(message), window, cx);
-                        }
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Downloads, verifies and swaps in the available update off the UI thread,
-    /// then quits the old process after the replacement was spawned.
-    fn start_update_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_phase.is_busy() {
-            return;
-        }
-        let Some(candidate) = self.update_phase.available().cloned() else {
-            self.show_update_feedback(
-                UpdatePhase::Failed("当前没有可安装的更新".to_owned()),
-                window,
-                cx,
-            );
-            return;
-        };
-        let Ok(current_exe) = std::env::current_exe() else {
-            self.show_update_feedback(
-                UpdatePhase::Failed("无法定位当前可执行文件".to_owned()),
-                window,
-                cx,
-            );
-            return;
-        };
-        let version = candidate.version.clone();
-        let token = updater::github_token();
-        // Ignore results from any check still in flight while installing.
-        self.update_check_generation = self.update_check_generation.wrapping_add(1);
-        self.update_feedback_generation = self.update_feedback_generation.wrapping_add(1);
-        self.update_phase = UpdatePhase::Downloading(version.clone());
-        cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    updater::download_and_install(&candidate, &current_exe, token.as_deref())
-                })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(()) => {
-                    this.update_phase = UpdatePhase::Installing(version);
-                    cx.notify();
-                    // The replacement binary was spawned; exit the old process.
-                    cx.quit();
-                }
-                Err(message) => {
-                    this.show_update_feedback(UpdatePhase::Failed(message), window, cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn on_check_for_updates(
-        &mut self,
-        _: &CheckForUpdates,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.start_update_check(true, window, cx);
-    }
-
-    fn on_install_update(
-        &mut self,
-        _: &InstallUpdate,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.start_update_install(window, cx);
-    }
-
-    fn on_update_badge_clicked(
-        &mut self,
-        _: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.start_update_install(window, cx);
-        self.focus_editor(window, cx);
     }
 
     fn on_file_new(&mut self, _: &FileNew, window: &mut Window, cx: &mut Context<Self>) {
@@ -1892,6 +1768,12 @@ impl WorkspaceView {
             PaletteCommand::FileOpen => self.open_from_dialog(window, cx),
             PaletteCommand::OpenFolder => self.open_folder_dialog(window, cx),
             PaletteCommand::FileSave => self.save_current(window, cx),
+            PaletteCommand::OpenMarkdownGuide => {
+                self.open_help_doc(crate::help_docs::MARKDOWN_GUIDE, window, cx)
+            }
+            PaletteCommand::OpenShortcutsGuide => {
+                self.open_help_doc(crate::help_docs::SHORTCUTS_GUIDE, window, cx)
+            }
             PaletteCommand::CopyCrashLogPath => self.copy_crash_log_path(window, cx),
             PaletteCommand::CheckForUpdates => self.start_update_check(true, window, cx),
             PaletteCommand::InstallUpdate => self.start_update_install(window, cx),
@@ -1996,6 +1878,10 @@ impl WorkspaceView {
     }
 
     fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.about_open {
+            self.close_about(window, cx);
+            return;
+        }
         if let Some(target) = overlay_dismiss_target(
             self.palette.is_open(),
             self.find.is_open(),
@@ -2039,6 +1925,11 @@ impl WorkspaceView {
         if self.menu_bar.is_open() {
             cx.stop_propagation();
             self.on_menu_bar_event(MenuBarEvent::Dismiss, cx);
+            return;
+        }
+        if self.about_open {
+            cx.stop_propagation();
+            self.close_about(window, cx);
             return;
         }
         let Some(target) = overlay_dismiss_target(
@@ -2247,8 +2138,16 @@ impl Render for WorkspaceView {
         let chrome = chrome_visibility(zen, self.sidebar.is_visible());
         let view_entity = cx.entity();
         let menu_bar_slot = titlebar::layout_for(self.titlebar_platform).show_menu_bar;
-        let menu_bar = (chrome.titlebar && menu_bar_slot)
-            .then(|| menu_bar::render_menu_bar(&theme, &self.menu_bar, &[], &view_entity, window));
+        let recent_entries = self.recent_files.menu_entries();
+        let menu_bar = (chrome.titlebar && menu_bar_slot).then(|| {
+            menu_bar::render_menu_bar(
+                &theme,
+                &self.menu_bar,
+                &recent_entries,
+                &view_entity,
+                window,
+            )
+        });
 
         let titlebar = chrome.titlebar.then(|| {
             titlebar::render_titlebar(
@@ -2273,7 +2172,6 @@ impl Render for WorkspaceView {
                 &self.mode_chip_focus,
             )
         });
-        let update_badge = self.update_phase.badge();
         let statusbar = chrome.statusbar.then(|| {
             statusbar::render_statusbar(
                 &theme,
@@ -2286,7 +2184,8 @@ impl Render for WorkspaceView {
                     error: self.state.error().or(self.state.notice()),
                     focus_mode: self.state.focus_mode(),
                     typewriter_mode: self.state.typewriter_mode(),
-                    update: update_badge.as_ref(),
+                    version: env!("CARGO_PKG_VERSION"),
+                    update: &self.update_phase,
                 },
                 &self.statusbar_focus,
                 cx.listener(Self::on_toggle_sidebar_clicked),
@@ -2336,6 +2235,14 @@ impl Render for WorkspaceView {
         let palette = self.palette.is_open().then(|| {
             palette::render_palette(&theme, &self.palette, &view_entity, &self.palette_focus)
         });
+        let about = self.about_open.then(|| {
+            about_dialog::render_about_dialog(
+                &theme,
+                &self.about_info,
+                &self.about_focus,
+                &view_entity,
+            )
+        });
         let root_focus = self.root_focus.clone();
 
         let mut root = div()
@@ -2368,6 +2275,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_install_update))
             .on_action(cx.listener(Self::on_show_outline))
             .on_action(cx.listener(Self::on_open_recent_file))
+            .on_action(cx.listener(Self::on_clear_recent_files))
             .on_action(cx.listener(Self::on_open_markdown_guide))
             .on_action(cx.listener(Self::on_open_shortcuts_guide))
             .on_action(cx.listener(Self::on_open_log_dir))
@@ -2429,6 +2337,9 @@ impl Render for WorkspaceView {
         if let Some(palette) = palette {
             root = root.child(palette);
         }
+        if let Some(about) = about {
+            root = root.child(about);
+        }
         root
     }
 }
@@ -2443,6 +2354,15 @@ fn is_current_document(current: Option<&Path>, target: &Path) -> bool {
 /// replacing it cancels the pending autosave debounce before it can fire.
 fn switch_needs_flush(current: Option<&Path>, should_autosave: bool, target: &Path) -> bool {
     current.is_some_and(|open| open != target) && should_autosave
+}
+
+/// Writes the outgoing dirty document synchronously before any editor swap
+/// (`打开` / `新建` / 内置帮助手册). Errors are returned as user-facing
+/// Chinese text; callers must abort the swap on `Err` so unsaved edits are
+/// never silently dropped.
+fn flush_before_switch(path: &Path, text: &str, line_ending: LineEnding) -> Result<(), String> {
+    file_ops::save_document(path, text, line_ending)
+        .map_err(|err| format!("保存失败，已中止切换：{err}"))
 }
 
 /// Byte offset in the loaded LF-normalised buffer for a workspace search hit.
@@ -2693,6 +2613,27 @@ mod tests {
         // Clean file, or an untitled doc with nothing autosavable, needs none.
         assert!(!switch_needs_flush(Some(current), false, other));
         assert!(!switch_needs_flush(None, false, other));
+    }
+
+    #[test]
+    fn switch_flush_aborts_when_dirty_document_cannot_be_written() {
+        let dir =
+            std::env::temp_dir().join(format!("typort-app-switch-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A directory where the file should live makes the atomic write fail.
+        let blocked = dir.join("blocked.md");
+        std::fs::create_dir(&blocked).unwrap();
+        let err = flush_before_switch(&blocked, "unsaved edit", LineEnding::Lf).unwrap_err();
+        assert!(err.starts_with("保存失败，已中止切换"), "got {err}");
+
+        let ok_path = dir.join("ok.md");
+        flush_before_switch(&ok_path, "第一行\n第二行", LineEnding::CrLf).unwrap();
+        assert_eq!(
+            typort_core::read_file(&ok_path).unwrap().text,
+            "第一行\n第二行"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3031,5 +2972,25 @@ mod tests {
         state.set_notice("提示三");
         state.reset_untitled();
         assert_eq!(state.notice(), None);
+    }
+
+    #[test]
+    fn builtin_help_document_has_no_path_and_requires_save_as() {
+        let mut state = WorkspaceState::from_loaded(PathBuf::from("/ws/a.md"), LineEnding::CrLf);
+        state.toggle_theme();
+        state.set_notice("旧提示");
+        let doc = crate::help_docs::MARKDOWN_GUIDE;
+        state.set_builtin(doc.file_name);
+        assert_eq!(state.path(), None, "built-in manuals are virtual documents");
+        assert_eq!(state.display_name(), doc.file_name);
+        assert_eq!(state.line_ending(), LineEnding::Lf);
+        assert_eq!(state.notice(), None);
+        assert_eq!(state.theme_mode(), ThemeMode::Dark);
+        assert!(!state.is_source_mode());
+        // Without a path, `保存` falls through to the Save As dialog and
+        // autosave never touches the bundled manual.
+        state.mark_changed();
+        assert!(state.is_dirty());
+        assert!(!state.should_autosave());
     }
 }

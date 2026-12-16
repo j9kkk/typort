@@ -95,6 +95,10 @@ pub enum PaletteCommand {
     FileOpen,
     OpenFolder,
     FileSave,
+    /// Open the built-in Markdown syntax manual in the editor.
+    OpenMarkdownGuide,
+    /// Open the built-in shortcuts cheat sheet in the editor.
+    OpenShortcutsGuide,
     /// Copy the platform crash-log path to the clipboard (low-frequency
     /// diagnostic entry; lives in the command palette rather than chrome).
     CopyCrashLogPath,
@@ -106,7 +110,7 @@ pub enum PaletteCommand {
 
 impl PaletteCommand {
     /// Canonical listing order (also used as the tie-break for equal scores).
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::ToggleSourceMode,
         Self::ToggleFocusMode,
         Self::ToggleTypewriterMode,
@@ -117,6 +121,8 @@ impl PaletteCommand {
         Self::FileOpen,
         Self::OpenFolder,
         Self::FileSave,
+        Self::OpenMarkdownGuide,
+        Self::OpenShortcutsGuide,
         Self::CopyCrashLogPath,
         Self::CheckForUpdates,
         Self::InstallUpdate,
@@ -135,6 +141,8 @@ impl PaletteCommand {
             Self::FileOpen => "打开文件…",
             Self::OpenFolder => "打开文件夹…",
             Self::FileSave => "保存",
+            Self::OpenMarkdownGuide => "Markdown 语法指南",
+            Self::OpenShortcutsGuide => "快捷键速查",
             Self::CopyCrashLogPath => "复制崩溃日志路径",
             Self::CheckForUpdates => "检查更新",
             Self::InstallUpdate => "安装更新",
@@ -813,7 +821,7 @@ mod tests {
     #[test]
     fn rank_commands_returns_all_in_order_and_filters_by_label() {
         assert_eq!(rank_commands(""), PaletteCommand::ALL.to_vec());
-        assert_eq!(PaletteCommand::ALL.len(), 13);
+        assert_eq!(PaletteCommand::ALL.len(), 15);
 
         assert_eq!(rank_commands("主题"), vec![PaletteCommand::ToggleTheme]);
         assert_eq!(
@@ -921,7 +929,7 @@ mod tests {
         assert_eq!(state.mode(), PaletteMode::Commands);
         assert_eq!(state.field_text(), ">");
         assert_eq!(state.query.as_str(), "");
-        assert_eq!(state.item_count(), 13);
+        assert_eq!(state.item_count(), 15);
         state.set_query("");
         assert_eq!(
             state.mode(),
@@ -945,7 +953,7 @@ mod tests {
         let mut state = PaletteState::new();
         state.open(PaletteMode::Commands, sample_files());
         assert_eq!(state.mode(), PaletteMode::Commands);
-        assert_eq!(state.item_count(), 13);
+        assert_eq!(state.item_count(), 15);
         state.set_query(">保存");
         assert_eq!(state.field_text(), ">保存");
         assert_eq!(state.query.as_str(), "保存");
@@ -956,7 +964,7 @@ mod tests {
         // Commands opened from Mod+Shift+P stay in command mode without `>`.
         state.set_query("");
         assert_eq!(state.mode(), PaletteMode::Commands);
-        assert_eq!(state.item_count(), 13);
+        assert_eq!(state.item_count(), 15);
     }
 
     #[test]
@@ -1035,7 +1043,7 @@ mod tests {
             Some(PaletteItem::Command(PaletteCommand::ALL[0]))
         );
         state.move_up();
-        assert_eq!(state.selected(), 12, "up from first wraps to last");
+        assert_eq!(state.selected(), 14, "up from first wraps to last");
         assert_eq!(
             state.selected_item(),
             Some(PaletteItem::Command(PaletteCommand::InstallUpdate))

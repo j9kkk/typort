@@ -325,10 +325,10 @@ fn checksum_manifest_rejects_malformed_lines() {
 }
 
 #[test]
-fn status_bar_badge_is_only_shown_for_actionable_or_feedback_phases() {
-    assert_eq!(UpdatePhase::Idle.badge(), None);
+fn update_phase_classifies_busy_transient_and_available() {
     assert!(!UpdatePhase::Idle.is_busy());
     assert!(!UpdatePhase::Idle.is_transient());
+    assert_eq!(UpdatePhase::Idle.available(), None);
 
     let candidate = UpdateCandidate {
         version: Version::new(0, 2, 0),
@@ -338,46 +338,29 @@ fn status_bar_badge_is_only_shown_for_actionable_or_feedback_phases() {
         checksums_url: None,
     };
 
-    let checking = UpdatePhase::Checking.badge().unwrap();
-    assert_eq!(checking.kind, UpdateBadgeKind::Busy);
-    assert!(!checking.is_actionable());
     assert!(UpdatePhase::Checking.is_busy());
+    assert!(!UpdatePhase::Checking.is_transient());
 
     let available_phase = UpdatePhase::Available(candidate.clone());
-    let available = available_phase.badge().unwrap();
-    assert_eq!(available.kind, UpdateBadgeKind::Action);
-    assert!(available.is_actionable());
-    assert!(available.label.contains("v0.2.0"), "{}", available.label);
-    assert!(available.label.contains("立即升级"), "{}", available.label);
     assert_eq!(available_phase.available(), Some(&candidate));
+    assert!(!available_phase.is_busy());
+    assert!(!available_phase.is_transient());
 
     let up_to_date = UpdatePhase::UpToDate(Version::new(0, 1, 0));
-    let info = up_to_date.badge().unwrap();
-    assert_eq!(info.kind, UpdateBadgeKind::Info);
-    assert!(info.label.contains("已是最新版本"), "{}", info.label);
     assert!(up_to_date.is_transient());
-    assert!(!info.is_actionable());
+    assert!(!up_to_date.is_busy());
 
     let downloading = UpdatePhase::Downloading(Version::new(0, 2, 0));
-    assert_eq!(downloading.badge().unwrap().kind, UpdateBadgeKind::Busy);
-    assert!(downloading.badge().unwrap().label.contains("正在下载"));
     assert!(downloading.is_busy());
+    assert!(!downloading.is_transient());
 
     let installing = UpdatePhase::Installing(Version::new(0, 2, 0));
-    assert_eq!(installing.badge().unwrap().kind, UpdateBadgeKind::Busy);
-    assert!(installing.badge().unwrap().label.contains("正在安装"));
     assert!(installing.is_busy());
+    assert!(!installing.is_transient());
 
     let failed = UpdatePhase::Failed("网络超时".to_owned());
-    let error = failed.badge().unwrap();
-    assert_eq!(error.kind, UpdateBadgeKind::Error);
-    assert!(
-        error.label.contains("更新失败：网络超时"),
-        "{}",
-        error.label
-    );
-    assert!(!error.is_actionable());
     assert!(failed.is_transient());
+    assert!(!failed.is_busy());
 }
 
 #[path = "tests_install.rs"]
