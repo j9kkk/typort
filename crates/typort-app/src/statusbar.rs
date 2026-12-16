@@ -16,6 +16,8 @@ use gpui::{
 use typort_core::{DocumentStats, document_stats};
 use typort_theme::{Color, ThemeMode, ThemeTokens};
 
+use crate::updater::{UpdateBadge, UpdateBadgeKind};
+
 /// Label of the sidebar toggle on the left of the status bar.
 pub const SIDEBAR_TOGGLE_LABEL: &str = "☰";
 
@@ -116,6 +118,8 @@ pub struct StatusbarFocusHandles {
     pub theme_toggle: FocusHandle,
     /// Word-count button opening the details popover.
     pub stats_toggle: FocusHandle,
+    /// One-click update button (only rendered while an update is offered).
+    pub update_action: FocusHandle,
 }
 
 /// View-model passed from the workspace to the status-bar renderer.
@@ -137,6 +141,8 @@ pub struct StatusbarModel<'a> {
     pub focus_mode: bool,
     /// Typewriter mode is active (mirrored from the editor).
     pub typewriter_mode: bool,
+    /// Compact update badge; `None` while the updater is idle.
+    pub update: Option<&'a UpdateBadge>,
 }
 
 fn hsla(color: Color) -> Hsla {
@@ -209,8 +215,38 @@ fn status_button(
         .child(label)
 }
 
+/// Non-interactive update feedback pill (checking / up-to-date / downloading /
+/// installing / failure). Uses the shared status-bar height, border and type
+/// tokens so it matches the neighbouring buttons without a new variant.
+fn update_notice(theme: &ThemeTokens, badge: &UpdateBadge) -> Stateful<Div> {
+    let typo = &theme.typography;
+    let (text, border) = match badge.kind {
+        UpdateBadgeKind::Error => (hsla(theme.danger), hsla(theme.danger)),
+        _ => (hsla(theme.text_secondary), hsla(theme.border)),
+    };
+    div()
+        .id("status-update-notice")
+        .flex()
+        .items_center()
+        .h(px(theme.spacing.statusbar_height - theme.spacing.xs))
+        .max_w(px(280.0))
+        .px(px(theme.spacing.sm))
+        .border(px(theme.border_width))
+        .border_color(border)
+        .rounded(px(theme.radius_control))
+        .bg(hsla(theme.statusbar_bg))
+        .text_color(text)
+        .text_size(px(typo.font_size_caption))
+        .font(ui_font(theme, typo.font_weight_medium))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .child(badge.label.clone())
+}
+
 /// Renders the minimal status bar.
-pub fn render_statusbar<FS, FT, FW, FB>(
+#[allow(clippy::too_many_arguments)]
+pub fn render_statusbar<FS, FT, FW, FB, FU>(
     theme: &ThemeTokens,
     model: StatusbarModel<'_>,
     focus: &StatusbarFocusHandles,
@@ -218,12 +254,14 @@ pub fn render_statusbar<FS, FT, FW, FB>(
     on_toggle_source: FS,
     on_toggle_theme: FT,
     on_toggle_stats: FW,
-) -> impl IntoElement + use<FS, FT, FW, FB>
+    on_update_action: FU,
+) -> impl IntoElement + use<FS, FT, FW, FB, FU>
 where
     FS: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     FT: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     FW: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     FB: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    FU: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
     let spacing = &theme.spacing;
     let typo = &theme.typography;
@@ -271,12 +309,29 @@ where
             .child(label)
     });
 
+    let update_badge = model.update.map(|badge| {
+        if badge.is_actionable() {
+            status_button(
+                theme,
+                "status-update-action",
+                SharedString::from(badge.label.clone()),
+                &focus.update_action,
+                true,
+                on_update_action,
+            )
+            .into_any_element()
+        } else {
+            update_notice(theme, badge).into_any_element()
+        }
+    });
+
     let right = div()
         .flex()
         .items_center()
         .gap(px(spacing.xs))
         .flex_shrink_0()
         .when_some(writing_badge, |row, badge| row.child(badge))
+        .when_some(update_badge, |row, badge| row.child(badge))
         .child(status_button(
             theme,
             "status-toggle-stats",

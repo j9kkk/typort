@@ -27,3 +27,11 @@ rfd.workspace = true
 typort-core.workspace = true
 typort-editor.workspace = true
 typort-theme.workspace = true
+# In-place online updater (pure Rust: rustls TLS, no tokio/openssl).
+ureq.workspace = true
+sha2.workspace = true
+zip.workspace = true
+tar.workspace = true
+flate2.workspace = true
+serde_json.workspace = true
+semver.workspace = true
