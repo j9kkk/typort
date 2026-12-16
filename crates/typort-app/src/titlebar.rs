@@ -21,11 +21,15 @@
 //! Linux uses native server-side decorations for the window buttons, so it
 //! draws the menu bar slot + document title group without caption controls.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClickEvent, Div, FocusHandle, FontFallbacks, FontWeight, Hsla, IntoElement,
-    MouseButton, MouseDownEvent, PathBuilder, Pixels, Rgba, Stateful, Window, WindowControlArea,
-    canvas, div, font, point, px,
+    App, Bounds, ClickEvent, DispatchPhase, Div, FocusHandle, FontFallbacks, FontWeight, Hitbox,
+    HitboxBehavior, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    PathBuilder, Pixels, Rgba, Stateful, Window, WindowControlArea, canvas, div, fill, font, point,
+    px,
 };
 use typort_theme::{Color, ThemeTokens};
 
@@ -269,19 +273,100 @@ fn paint_caption_glyph(
     }
 }
 
-/// Full-button canvas that paints the vector glyph centered inside `bounds`
-/// and picks its color from whether the pointer is over this button.
-fn caption_icon(glyph: CaptionGlyph, idle: Hsla, hover: Hsla) -> impl IntoElement {
-    let geometry = glyph_geometry(glyph);
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let color = if bounds.contains(&window.mouse_position()) {
-                hover
+/// Whether a caption control renders in its hover state.
+///
+/// The pointer must be over the platform window (`window.is_window_hovered()`,
+/// cleared by Windows `WM_NCMOUSELEAVE`, window deactivation and pointer exit)
+/// **and** over this button's own GPUI hitbox (which respects occlusion by
+/// dropdown backdrops and overlays). A raw `bounds.contains(mouse_position)`
+/// check drifts from the hitbox whenever the pointer leaves the window or an
+/// overlay covers the button.
+pub const fn caption_control_hovered(window_hovered: bool, hitbox_hovered: bool) -> bool {
+    window_hovered && hitbox_hovered
+}
+
+/// Resolved paint colors for one caption control in a single frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptionPaintColors {
+    /// Hover background fill; `None` in the idle state.
+    pub background: Option<Color>,
+    /// Vector glyph stroke color.
+    pub glyph: Color,
+}
+
+/// Background and glyph colors for one caption button, resolved from the same
+/// hover state so the close button's red background and white glyph always
+/// appear and disappear together (never a stale white glyph on an idle bar).
+pub fn caption_paint_colors(
+    theme: &ThemeTokens,
+    is_close: bool,
+    hovered: bool,
+) -> CaptionPaintColors {
+    if hovered {
+        CaptionPaintColors {
+            background: Some(if is_close {
+                theme.danger
             } else {
-                idle
-            };
-            paint_caption_glyph(window, bounds, geometry, color);
+                theme.bg_hover
+            }),
+            glyph: if is_close {
+                theme.text_on_accent
+            } else {
+                theme.text_primary
+            },
+        }
+    } else {
+        CaptionPaintColors {
+            background: None,
+            glyph: theme.text_secondary,
+        }
+    }
+}
+
+/// Full-button canvas that paints the hover background and the vector glyph
+/// from one shared hover state ([`caption_control_hovered`]) and repaints when
+/// the pointer enters/leaves the button or the window.
+fn caption_surface(
+    button: CaptionButton,
+    glyph: CaptionGlyph,
+    theme: &ThemeTokens,
+) -> impl IntoElement {
+    let geometry = glyph_geometry(glyph);
+    let is_close = button == CaptionButton::Close;
+    let theme = theme.clone();
+    canvas(
+        |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, hitbox: Hitbox, window, _cx| {
+            let hovered =
+                caption_control_hovered(window.is_window_hovered(), hitbox.is_hovered(window));
+            let colors = caption_paint_colors(&theme, is_close, hovered);
+            if let Some(background) = colors.background {
+                window.paint_quad(fill(bounds, hsla(background)));
+            }
+            paint_caption_glyph(window, bounds, geometry, hsla(colors.glyph));
+
+            let current_view = window.current_view();
+            let state = Rc::new(Cell::new(hovered));
+            window.on_mouse_event({
+                let hitbox = hitbox.clone();
+                let state = state.clone();
+                move |_: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let next = caption_control_hovered(
+                            window.is_window_hovered(),
+                            hitbox.is_hovered(window),
+                        );
+                        if state.replace(next) != next {
+                            cx.notify(current_view);
+                        }
+                    }
+                }
+            });
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, _window, cx| {
+                if phase == DispatchPhase::Bubble && state.replace(false) {
+                    cx.notify(current_view);
+                }
+            });
         },
     )
     .size_full()
@@ -386,6 +471,7 @@ where
         .when_some(mode_chip, |row, chip| row.child(chip));
 
     let is_windows = platform == TitlebarPlatform::Windows;
+    let on_drag_start = Rc::new(on_drag_start);
     let drag_layer = div()
         .absolute()
         .top_0()
@@ -393,7 +479,21 @@ where
         .w_full()
         .h_full()
         .bg(drag_bg)
+        // Blank-titlebar presses dismiss an open dropdown (left starts the
+        // window move / native caption drag, right & middle just close). The
+        // listener never stops propagation so the Windows `WM_NCLBUTTONDOWN`
+        // caption drag/maximize keeps working.
+        .on_any_mouse_down({
+            let on_drag_start = on_drag_start.clone();
+            move |event: &MouseDownEvent, window, cx| {
+                if !is_windows && event.button == MouseButton::Left {
+                    return;
+                }
+                on_drag_start(event, window, cx);
+            }
+        })
         .when(!is_windows, |layer| {
+            let on_drag_start = on_drag_start.clone();
             layer.on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 on_drag_start(event, window, cx);
                 window.start_window_move();
@@ -473,9 +573,10 @@ where
 /// Standard Windows caption button. The native [`WindowControlArea`] drives
 /// minimize / maximize-restore / close through `WM_NCHITTEST` +
 /// `WM_NCLBUTTONUP`; there is deliberately no GPUI click handler here so the
-/// native transition runs exactly once. The glyph is a 10×10 vector drawn by
-/// [`caption_icon`]; `.occlude()` keeps the drag layer beneath this button
-/// out of the hit-test list.
+/// native transition runs exactly once. The hover background and 10×10 vector
+/// glyph are painted by [`caption_surface`] from one shared hover state;
+/// `.occlude()` keeps the drag layer beneath this button out of the hit-test
+/// list.
 fn window_control(
     theme: &ThemeTokens,
     id: &'static str,
@@ -483,18 +584,6 @@ fn window_control(
     maximized: bool,
     area: WindowControlArea,
 ) -> Stateful<Div> {
-    let is_close = button == CaptionButton::Close;
-    let hover_bg = hsla(if is_close {
-        theme.danger
-    } else {
-        theme.bg_hover
-    });
-    let idle_icon = hsla(theme.text_secondary);
-    let hover_icon = hsla(if is_close {
-        theme.text_on_accent
-    } else {
-        theme.text_primary
-    });
     let glyph = caption_glyph(button, maximized);
 
     div()
@@ -507,8 +596,7 @@ fn window_control(
         .h_full()
         .window_control_area(area)
         .cursor_pointer()
-        .hover(move |style| style.bg(hover_bg))
-        .child(caption_icon(glyph, idle_icon, hover_icon))
+        .child(caption_surface(button, glyph, theme))
 }
 
 #[cfg(test)]
@@ -701,6 +789,79 @@ mod tests {
                 !source.contains(forbidden),
                 "titlebar must not contain literal font glyph {forbidden:?}"
             );
+        }
+    }
+
+    #[test]
+    fn caption_hover_requires_window_hover_and_hitbox_hover() {
+        // Idle pointer: neither the window nor the hitbox is hovered.
+        assert!(!caption_control_hovered(false, false));
+        // Pointer left the window / window deactivated (`WM_NCMOUSELEAVE`
+        // clears `is_window_hovered` while the stale hitbox still matches).
+        assert!(!caption_control_hovered(false, true));
+        // An overlay/backdrop occludes the button: hitbox not hovered.
+        assert!(!caption_control_hovered(true, false));
+        // Only an unoccluded hitbox inside a hovered window paints hover.
+        assert!(caption_control_hovered(true, true));
+    }
+
+    #[test]
+    fn close_hover_paints_red_background_with_white_glyph_in_sync() {
+        use typort_theme::ThemeMode;
+
+        let theme = ThemeTokens::for_mode(ThemeMode::Light);
+        let hovered = caption_paint_colors(&theme, true, true);
+        assert_eq!(hovered.background, Some(theme.danger));
+        assert_eq!(hovered.glyph, theme.text_on_accent);
+        assert_ne!(hovered.glyph, theme.text_secondary);
+
+        // Mouse leaves window / occluded / idle: both background and glyph
+        // fall back together, never white-on-white or red-with-dark-glyph.
+        let idle = caption_paint_colors(&theme, true, false);
+        assert_eq!(idle.background, None);
+        assert_eq!(idle.glyph, theme.text_secondary);
+
+        let control_hovered = caption_paint_colors(&theme, false, true);
+        assert_eq!(control_hovered.background, Some(theme.bg_hover));
+        assert_eq!(control_hovered.glyph, theme.text_primary);
+        let control_idle = caption_paint_colors(&theme, false, false);
+        assert_eq!(control_idle.background, None);
+        assert_eq!(control_idle.glyph, theme.text_secondary);
+    }
+
+    #[test]
+    fn caption_glyph_never_reads_raw_mouse_position() {
+        let source = include_str!("titlebar.rs");
+        // Split so this assertion itself does not contain the forbidden text.
+        let forbidden = ["bounds.contains(&window.", "mouse_position())"].concat();
+        assert!(
+            !source.contains(&forbidden),
+            "caption hover must follow hitbox + is_window_hovered(), not raw bounds"
+        );
+        assert!(source.contains("caption_control_hovered("));
+        assert!(source.contains("window.is_window_hovered()"));
+        assert!(source.contains("hitbox.is_hovered(window)"));
+    }
+
+    #[test]
+    fn blank_titlebar_press_dismisses_on_every_platform() {
+        let source = include_str!("titlebar.rs");
+        assert!(
+            source.contains("on_any_mouse_down"),
+            "blank titlebar drag area must dismiss open dropdowns on any button"
+        );
+        for platform in [
+            TitlebarPlatform::MacOs,
+            TitlebarPlatform::Windows,
+            TitlebarPlatform::Linux,
+        ] {
+            let layout = layout_for(platform);
+            // Windows keeps the native caption drag area; Mac/Linux keep the
+            // GPUI start_window_move drag listener.
+            if layout.show_window_controls {
+                assert!(source.contains("WindowControlArea::Drag"));
+            }
+            assert!(layout.show_menu_bar || platform == TitlebarPlatform::MacOs);
         }
     }
 }

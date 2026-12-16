@@ -4,14 +4,16 @@
 //! exclusively from [`crate::menu_spec`]; this module only owns the dropdown
 //! state machine and its theme-token styling (global 1px border, control /
 //! panel radii from [`ThemeTokens`]). Every interactive row forwards its event
-//! to `WorkspaceView`, which closes the menu and dispatches the matching GPUI
-//! action through the same window dispatch path used by the native macOS menu.
+//! to `WorkspaceView`, which closes the menu and runs the command through
+//! [`WorkspaceView::on_menu_command`]: focus returns to the editor for
+//! editor-owned commands, then the shared GPUI action is dispatched through
+//! the same window dispatch path used by the native macOS menu.
 
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FontFallbacks, FontWeight, Hsla,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Rgba, Stateful, Window,
-    anchored, canvas, deferred, div, font, point, px,
+    IntoElement, MouseDownEvent, MouseMoveEvent, PathBuilder, Rgba, Stateful, Window, anchored,
+    canvas, deferred, div, font, point, px,
 };
 use typort_theme::{Color, ThemeTokens};
 
@@ -281,12 +283,14 @@ pub fn render_menu_bar(
                             .occlude()
                             .w(viewport.width)
                             .h(backdrop_height)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                view_handler(view, |this, _: &MouseDownEvent, _window, cx| {
+                            // Any pointer button dismisses: right/middle clicks
+                            // on blank chrome must close the dropdown too.
+                            .on_any_mouse_down(view_handler(
+                                view,
+                                |this, _: &MouseDownEvent, _window, cx| {
                                     this.on_menu_bar_event(MenuBarEvent::Dismiss, cx);
-                                }),
-                            ),
+                                },
+                            )),
                     ),
             )
             .with_priority(1),
@@ -441,8 +445,7 @@ fn item_row(
                 view,
                 move |this, _: &ClickEvent, window, cx| {
                     if let Some(command) = command.clone() {
-                        this.on_menu_bar_event(MenuBarEvent::Dismiss, cx);
-                        window.dispatch_action(command.to_gpui_action(), cx);
+                        this.on_menu_command(command, window, cx);
                     }
                 },
             ));

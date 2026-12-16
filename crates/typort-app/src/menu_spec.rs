@@ -91,6 +91,20 @@ impl MenuCommand {
             MenuCommand::OpenRecent(path) => Box::new(OpenRecentFile { path: path.clone() }),
         }
     }
+
+    /// Whether the command is handled by `typort_editor::EditorView` rather
+    /// than by a `WorkspaceView` handler on the shell root.
+    ///
+    /// GPUI dispatches an action to the focused node and its ancestors only,
+    /// so a self-drawn dropdown must move focus back to the editor before
+    /// dispatching these — otherwise clicking a menu after focusing the
+    /// sidebar, find bar or status bar would silently drop the command.
+    pub const fn requires_editor_focus(&self) -> bool {
+        match self {
+            MenuCommand::Action(action) => action.is_editor_action(),
+            MenuCommand::OpenRecent(_) => false,
+        }
+    }
 }
 
 /// One dynamic recent-file entry (supplied at render time, not persisted here).
@@ -249,6 +263,38 @@ impl MenuAction {
     /// Built-in heading levels accepted by [`MenuAction::SetHeading`].
     pub const fn is_valid_heading(level: u8) -> bool {
         level >= 1 && level <= 6
+    }
+
+    /// Whether this action is handled by `typort_editor::EditorView` (undone /
+    /// formatting / paragraph / writing-mode commands) instead of the
+    /// workspace shell. Mirrors where each GPUI `on_action` listener lives.
+    pub const fn is_editor_action(self) -> bool {
+        matches!(
+            self,
+            MenuAction::Undo
+                | MenuAction::Redo
+                | MenuAction::Cut
+                | MenuAction::Copy
+                | MenuAction::Paste
+                | MenuAction::SelectAll
+                | MenuAction::SetParagraph
+                | MenuAction::SetHeading(_)
+                | MenuAction::InsertOrderedList
+                | MenuAction::InsertBulletList
+                | MenuAction::InsertTaskList
+                | MenuAction::InsertQuote
+                | MenuAction::InsertCodeBlock
+                | MenuAction::InsertHr
+                | MenuAction::ToggleBold
+                | MenuAction::ToggleItalic
+                | MenuAction::ToggleStrikethrough
+                | MenuAction::ToggleInlineCode
+                | MenuAction::InsertLink
+                | MenuAction::ClearFormat
+                | MenuAction::ToggleSourceMode
+                | MenuAction::ToggleFocusMode
+                | MenuAction::ToggleTypewriterMode
+        )
     }
 
     /// Maps the contract action to the GPUI action dispatched when the menu

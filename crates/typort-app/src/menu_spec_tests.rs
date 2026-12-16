@@ -273,7 +273,7 @@ fn recent_files_slot_expands_and_dispatches_paths() {
 
 #[test]
 fn native_menus_are_generated_from_the_same_spec() {
-    let native = to_gpui_menus();
+    let native = crate::menu_native::to_gpui_menus_for(&[], false);
     assert_eq!(native.len(), MENU_COUNT);
     let titles: Vec<&str> = native.iter().map(|menu| menu.name.as_ref()).collect();
     let spec_titles: Vec<&str> = menus().iter().map(|menu| menu.top.title()).collect();
@@ -309,4 +309,65 @@ fn native_menus_are_generated_from_the_same_spec() {
         })
         .expect("native recent files submenu");
     assert!(recent.disabled, "empty recent submenu is disabled");
+}
+
+#[test]
+fn editor_owned_actions_are_classified_for_focus_routing() {
+    // Every editor handler registered in `typort_editor::EditorView::render`
+    // must be routed through the editor focus handle before dispatch.
+    for action in [
+        MenuAction::Undo,
+        MenuAction::Redo,
+        MenuAction::Cut,
+        MenuAction::Copy,
+        MenuAction::Paste,
+        MenuAction::SelectAll,
+        MenuAction::SetParagraph,
+        MenuAction::SetHeading(2),
+        MenuAction::InsertOrderedList,
+        MenuAction::InsertBulletList,
+        MenuAction::InsertTaskList,
+        MenuAction::InsertQuote,
+        MenuAction::InsertCodeBlock,
+        MenuAction::InsertHr,
+        MenuAction::ToggleBold,
+        MenuAction::ToggleItalic,
+        MenuAction::ToggleStrikethrough,
+        MenuAction::ToggleInlineCode,
+        MenuAction::InsertLink,
+        MenuAction::ClearFormat,
+        MenuAction::ToggleSourceMode,
+        MenuAction::ToggleFocusMode,
+        MenuAction::ToggleTypewriterMode,
+    ] {
+        assert!(action.is_editor_action(), "{action:?} must route to editor");
+        assert!(MenuCommand::Action(action).requires_editor_focus());
+    }
+    // Shell actions are handled by `WorkspaceView` listeners on the root, which
+    // stay on the dispatch path from any focused control.
+    for action in [
+        MenuAction::FileNew,
+        MenuAction::FileOpen,
+        MenuAction::OpenFolder,
+        MenuAction::FileSave,
+        MenuAction::FileSaveAs,
+        MenuAction::Quit,
+        MenuAction::OpenFind,
+        MenuAction::OpenReplace,
+        MenuAction::CommandPalette,
+        MenuAction::ToggleSidebar,
+        MenuAction::ShowOutline,
+        MenuAction::WorkspaceSearch,
+        MenuAction::ToggleZenMode,
+        MenuAction::ToggleTheme,
+        MenuAction::OpenMarkdownGuide,
+        MenuAction::OpenShortcutsGuide,
+        MenuAction::CheckForUpdates,
+        MenuAction::OpenLogDir,
+        MenuAction::ShowAbout,
+    ] {
+        assert!(!action.is_editor_action(), "{action:?} is shell-owned");
+        assert!(!MenuCommand::Action(action).requires_editor_focus());
+    }
+    assert!(!MenuCommand::OpenRecent(PathBuf::from("/ws/a.md")).requires_editor_focus());
 }

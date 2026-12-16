@@ -107,3 +107,47 @@ fn forwarded_events_drive_the_state_machine() {
     assert!(state.apply(MenuBarEvent::Dismiss));
     assert!(!state.is_open());
 }
+
+#[test]
+fn titlebar_press_or_backdrop_click_dismisses_any_open_dropdown() {
+    // Titlebar blank-area press and the outside-click backdrop both forward
+    // `Dismiss` (backdrop listens to every pointer button). Any open top-level
+    // menu with an expanded submenu must close completely.
+    for top in TopMenu::ALL {
+        let mut state = MenuBarState::new();
+        assert!(state.apply(MenuBarEvent::ToggleTop(top.index())));
+        assert!(state.apply(MenuBarEvent::HoverRow {
+            index: 4,
+            has_submenu: true,
+        }));
+        assert!(state.apply(MenuBarEvent::Dismiss));
+        assert!(!state.is_open(), "{top:?} dropdown stayed open");
+        assert_eq!(state.submenu_index(), None);
+    }
+}
+
+#[test]
+fn backdrop_listens_to_any_pointer_button() {
+    let source = include_str!("menu_bar.rs");
+    assert!(
+        source.contains("on_any_mouse_down"),
+        "backdrop must dismiss on left/right/middle presses"
+    );
+    assert!(
+        !source.contains("on_mouse_down"),
+        "backdrop must not be restricted to a single pointer button"
+    );
+}
+
+#[test]
+fn chosen_row_runs_through_workspace_menu_command() {
+    let source = include_str!("menu_bar.rs");
+    assert!(
+        source.contains("this.on_menu_command(command"),
+        "dropdown clicks must route through WorkspaceView::on_menu_command"
+    );
+    assert!(
+        !source.contains("window.dispatch_action("),
+        "dropdown must not bypass editor focus routing"
+    );
+}

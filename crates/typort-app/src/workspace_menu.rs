@@ -10,11 +10,30 @@ use gpui::{Context, Window};
 
 use super::WorkspaceView;
 use crate::menu_bar::MenuBarEvent;
-use crate::menu_spec::OpenRecentFile;
+use crate::menu_spec::{MenuCommand, OpenRecentFile};
 use crate::sidebar::SidebarTab;
 use crate::{OpenLogDir, OpenMarkdownGuide, OpenShortcutsGuide, ShowAbout, ShowOutline};
 
 impl WorkspaceView {
+    /// Runs one chosen dropdown command: closes the dropdown, moves focus back
+    /// to the editor for editor-owned commands (GPUI dispatches an action to
+    /// the focused node and its ancestors only, so a command picked while the
+    /// sidebar, find bar or status bar owns focus would otherwise be dropped),
+    /// then dispatches the shared GPUI action through the window — the same
+    /// action the native macOS menu invokes.
+    pub(crate) fn on_menu_command(
+        &mut self,
+        command: MenuCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_menu_bar_event(MenuBarEvent::Dismiss, cx);
+        if command.requires_editor_focus() {
+            self.focus_editor(window, cx);
+        }
+        window.dispatch_action(command.to_gpui_action(), cx);
+    }
+
     /// Shows a status-bar hint that fades after a short delay unless a newer
     /// notice/hint replaced it in the meantime.
     pub(super) fn show_transient_notice(

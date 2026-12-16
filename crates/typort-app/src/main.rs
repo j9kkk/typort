@@ -337,7 +337,14 @@ mod tests {
     fn menus_cover_six_chinese_menus_from_shared_spec() {
         let menus = menu_spec::to_gpui_menus();
         let names: Vec<&str> = menus.iter().map(|menu| menu.name.as_ref()).collect();
-        assert_eq!(names, ["文件", "编辑", "段落", "格式", "视图", "帮助"]);
+        let six = ["文件", "编辑", "段落", "格式", "视图", "帮助"];
+        if cfg!(target_os = "macos") {
+            let mut expected = vec![menu_native::APP_MENU_NAME];
+            expected.extend(six);
+            assert_eq!(names, expected, "macOS leads with the Typort app menu");
+        } else {
+            assert_eq!(names, six);
+        }
 
         let file = menu_named(&menus, "文件").expect("文件 menu");
         let file_actions: Vec<&str> = file
