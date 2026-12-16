@@ -122,6 +122,31 @@ fn backspace_on_backtick_fences_leaves_no_orphans() {
 }
 
 #[test]
+fn quoted_and_indented_fences_keep_editor_behaviour_consistent() {
+    // Existing quoted closing fence: Enter inserts a plain newline.
+    let mut quoted = state("> ```bash\n> hi\n> ```");
+    quoted.set_selection(Selection::collapsed(9));
+    quoted.insert_newline();
+    assert_eq!(quoted.text(), "> ```bash\n> \n> hi\n> ```");
+    assert_eq!(quoted.selection(), Selection::collapsed(12));
+
+    // Caret on a closing fence line (inside the open fence) never auto-closes.
+    let input = "```bash\necho hi\n```";
+    let mut closed = state(input);
+    closed.set_selection(Selection::collapsed(input.len()));
+    closed.insert_newline();
+    assert_eq!(closed.text(), "```bash\necho hi\n```\n");
+    assert_eq!(closed.selection(), Selection::collapsed(input.len() + 1));
+
+    // Typing a backtick inside a quoted fence body stays verbatim.
+    let mut body = state("> ```\n> code\n> ```");
+    body.set_selection(Selection::collapsed(12));
+    replace_text_input(&mut body, None, "`");
+    assert_eq!(body.text(), "> ```\n> code`\n> ```");
+    assert_eq!(body.selection(), Selection::collapsed(13));
+}
+
+#[test]
 fn backticks_inside_fence_are_not_auto_paired_in_editor() {
     let mut s = state("```\ncode\n```");
     s.set_selection(Selection::collapsed(4));

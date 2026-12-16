@@ -247,6 +247,94 @@ fn smart_backspace_deletes_fence_ticks_one_at_a_time() {
 }
 
 #[test]
+fn smart_enter_on_closing_fence_or_inside_outer_fence_does_not_close() {
+    let input = "```bash\necho hi\n```";
+    assert!(smart_enter(input, caret(input.len())).is_none());
+
+    let input = "~~~md\n```\n~~~";
+    assert_eq!(input.len(), 13);
+    assert!(smart_enter(input, caret(9)).is_none());
+
+    let input = "> ```bash\n> hi\n> ```";
+    let edit = smart_enter(input, caret(input.len())).expect("quote continuation only");
+    let (text, sel) = apply(input, edit);
+    assert_eq!(text, "> ```bash\n> hi\n> ```\n> ");
+    assert_eq!(sel, caret(input.len() + 3));
+
+    let input = "    ```bash\n    hi\n    ```";
+    assert!(smart_enter(input, caret(input.len())).is_none());
+
+    // An indented/closed fence still auto-closes when it is a fresh opener.
+    let input = "> ```bash";
+    let edit = smart_enter(input, caret(input.len())).unwrap();
+    let (text, sel) = apply(input, edit);
+    assert_eq!(text, "> ```bash\n> \n> ```");
+    assert_eq!(sel, caret(12));
+}
+
+#[test]
+fn smart_enter_skips_paired_blocks_below_when_auto_closing() {
+    let input = "```rust\n\n```bash\necho 1\n```";
+    let edit = smart_enter(input, caret(7)).expect("new opener above a closed block");
+    let (text, sel) = apply(input, edit);
+    assert_eq!(text, "```rust\n\n```\n\n```bash\necho 1\n```");
+    assert_eq!(sel, caret(8));
+
+    let input = "```rust\n\n```\nx\n```";
+    let edit = smart_enter(input, caret(7)).expect("closed block below");
+    let (text, sel) = apply(input, edit);
+    assert_eq!(text, "```rust\n\n```\n\n```\nx\n```");
+    assert_eq!(sel, caret(8));
+
+    // A truly unpaired closing fence below still suppresses auto-close.
+    assert!(smart_enter("```rust\n\n```", caret(7)).is_none());
+    assert!(smart_enter("```rust\ncode\n```", caret(7)).is_none());
+}
+
+#[test]
+fn quote_and_indent_fence_prefixes_are_recognized_consistently() {
+    // Existing quoted closing fence: no auto-close fence is inserted (the
+    // plain quote continuation still applies).
+    let input = "> ```bash\n> hi\n> ```";
+    let edit = smart_enter(input, caret(9)).expect("quote continuation");
+    let (text, sel) = apply(input, edit);
+    assert_eq!(text, "> ```bash\n> \n> hi\n> ```");
+    assert_eq!(sel, caret(12));
+    assert_eq!(text.matches("```").count(), 2);
+
+    let input = "    ```bash\n    hi\n    ```";
+    let le = input.find('\n').unwrap();
+    assert!(smart_enter(input, caret(le)).is_none());
+
+    // Backticks typed inside quoted / indented fences stay verbatim.
+    let input = "> ```\n> code\n> ```";
+    assert!(auto_pair_char(input, caret(12), '`').is_none());
+    let (text, at) = type_char(input, 12, '`');
+    assert_eq!(text, "> ```\n> code`\n> ```");
+    assert_eq!(at, 13);
+
+    let input = "    ```\n    code\n    ```";
+    let le = input.find("\n    ```").unwrap();
+    assert!(auto_pair_char(input, caret(le), '`').is_none());
+}
+
+#[test]
+fn opener_line_end_without_trailing_newline_is_not_inside_fence() {
+    // No-terminator opener line end matches a terminated one.
+    let a = auto_pair_char("```rust", caret(7), '`');
+    let b = auto_pair_char("```rust\n", caret(7), '`');
+    assert_eq!(a, b);
+    let edit = a.unwrap();
+    assert_eq!(edit.op.inserted, "``");
+    assert_eq!(edit.selection, caret(8));
+
+    // Body line ends (with or without trailing newline) stay inside the fence.
+    assert!(auto_pair_char("```rust\ncode", caret(12), '`').is_none());
+    assert!(auto_pair_char("```rust\ncode\n", caret(12), '`').is_none());
+    assert!(auto_pair_char("```\n", caret(4), '`').is_none());
+}
+
+#[test]
 fn fence_cursor_mapping_is_exact_while_typing_and_after_auto_close() {
     fn assert_identity(text: &str, caret_offset: usize) {
         let ast = parse_document(text, 0);

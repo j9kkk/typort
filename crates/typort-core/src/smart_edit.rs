@@ -218,52 +218,95 @@ fn fence_line_prefix_len(line: &str) -> usize {
     pos
 }
 
-/// A fenced code block marker run (` ``` ` or `~~~`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A fenced code block marker run (` ``` ` or `~~~`) together with the
+/// indent/quote prefix it was written under; closing fences must reuse the
+/// same prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct FenceMarker {
     ch: char,
     count: usize,
+    prefix: String,
 }
 
 fn parse_fence_marker_line(line: &str) -> Option<FenceMarker> {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
-        return None;
-    }
-    let ch = trimmed.chars().next()?;
+    let prefix_len = fence_line_prefix_len(line);
+    let rest = &line[prefix_len..];
+    let ch = rest.chars().next()?;
     if ch != '`' && ch != '~' {
         return None;
     }
-    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    let count = rest.chars().take_while(|&c| c == ch).count();
     if count < 3 {
         return None;
     }
-    let rest = &trimmed[count..];
-    if ch == '`' && rest.contains('`') {
+    let info = &rest[count..];
+    if ch == '`' && info.contains('`') {
         return None;
     }
-    Some(FenceMarker { ch, count })
+    Some(FenceMarker {
+        ch,
+        count,
+        prefix: line[..prefix_len].to_string(),
+    })
 }
 
-fn is_fence_close_for(line: &str, marker: FenceMarker) -> bool {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
+fn is_fence_close_for(line: &str, marker: &FenceMarker) -> bool {
+    let prefix_len = fence_line_prefix_len(line);
+    if line[..prefix_len] != marker.prefix {
         return false;
     }
-    let count = trimmed.chars().take_while(|&c| c == marker.ch).count();
-    count > 0 && count >= marker.count && trimmed[count..].trim().is_empty()
+    let rest = &line[prefix_len..];
+    let count = rest.chars().take_while(|&c| c == marker.ch).count();
+    count > 0 && count >= marker.count && rest[count..].trim().is_empty()
+}
+
+/// Fence state just before the line starting at `limit`: `Some` when that line
+/// sits inside an open fence body or is its closing fence.
+fn fence_open_before_line(text: &str, limit: usize) -> Option<FenceMarker> {
+    let mut pos = 0usize;
+    let mut open: Option<FenceMarker> = None;
+    while pos < limit {
+        let (content_end, next_start) = line_content_bounds(text, pos);
+        let line = &text[pos..content_end];
+        match &open {
+            Some(marker) => {
+                if is_fence_close_for(line, marker) {
+                    open = None;
+                }
+            }
+            None => {
+                if let Some(marker) = parse_fence_marker_line(line) {
+                    open = Some(marker);
+                }
+            }
+        }
+        if next_start <= pos {
+            break;
+        }
+        pos = next_start;
+    }
+    open
 }
 
 /// True when `offset` sits in the body of a fenced code block (between its
 /// opening and closing fence lines), so inline auto-pairing must stay off.
 fn offset_inside_code_fence(text: &str, offset: usize) -> bool {
+    let offset = offset.min(text.len());
     let mut pos = 0usize;
     let mut open: Option<FenceMarker> = None;
     loop {
         let (content_end, next_start) = line_content_bounds(text, pos);
         let line = &text[pos..content_end];
-        let contains = offset >= pos && (offset < next_start || next_start == pos);
-        match open {
+        // A final line without a trailing terminator still owns the byte offset
+        // at `content_end`; `next_start == pos` must not fabricate an extra
+        // ghost line inside the fence.
+        let has_terminator = next_start > content_end;
+        let contains = if has_terminator {
+            offset >= pos && offset < next_start
+        } else {
+            offset >= pos && offset <= content_end
+        };
+        match &open {
             Some(marker) => {
                 if is_fence_close_for(line, marker) {
                     if contains {
@@ -285,7 +328,7 @@ fn offset_inside_code_fence(text: &str, offset: usize) -> bool {
                 }
             }
         }
-        if next_start <= pos {
+        if !has_terminator || next_start <= pos {
             return false;
         }
         pos = next_start;
@@ -306,7 +349,7 @@ fn preferred_line_ending(text: &str, le: usize) -> &'static str {
     }
 }
 
-fn has_closing_fence_below(text: &str, le: usize, marker: FenceMarker) -> bool {
+fn has_closing_fence_below(text: &str, le: usize, marker: &FenceMarker) -> bool {
     let mut pos = if text[le..].starts_with("\r\n") {
         le + 2
     } else if text[le..].starts_with('\n') {
@@ -314,23 +357,59 @@ fn has_closing_fence_below(text: &str, le: usize, marker: FenceMarker) -> bool {
     } else {
         return false;
     };
+    let mut lines: Vec<&str> = Vec::new();
     loop {
         let (content_end, next_start) = line_content_bounds(text, pos);
-        if is_fence_close_for(&text[pos..content_end], marker) {
-            return true;
-        }
+        lines.push(&text[pos..content_end]);
         if next_start <= pos {
-            return false;
+            break;
         }
         pos = next_start;
+    }
+    // Pair complete fence blocks below from the bottom up; a leftover bare
+    // closing fence above all pairs is the only thing that means the opener
+    // already has its own closing fence.
+    let mut pending_close: Option<FenceMarker> = None;
+    for line in lines.iter().rev() {
+        let Some(parsed) = parse_fence_marker_line(line) else {
+            continue;
+        };
+        match &pending_close {
+            Some(close_marker) => {
+                if parsed.ch == close_marker.ch
+                    && parsed.count <= close_marker.count
+                    && parsed.prefix == close_marker.prefix
+                {
+                    pending_close = None;
+                }
+            }
+            None => {
+                if is_fence_close_for(line, &parsed) {
+                    pending_close = Some(parsed);
+                }
+            }
+        }
+    }
+    match pending_close {
+        Some(close_marker) => {
+            close_marker.ch == marker.ch
+                && close_marker.count >= marker.count
+                && close_marker.prefix == marker.prefix
+        }
+        None => false,
     }
 }
 
 /// Enter at the end of a fence opener line (` ``` ` / ` ```bash `, with
 /// optional indent or quote prefix) auto-closes the block when no matching
 /// closing fence exists below, leaving the caret on the blank code line.
-fn fence_enter(text: &str, caret: usize, line: &str, le: usize) -> Option<SmartEdit> {
+fn fence_enter(text: &str, ls: usize, caret: usize, line: &str, le: usize) -> Option<SmartEdit> {
     if caret != le {
+        return None;
+    }
+    // A line inside an open fence body or on its closing fence is never a new
+    // opener, even when it consists of nothing but backticks.
+    if fence_open_before_line(text, ls).is_some() {
         return None;
     }
     let prefix_len = fence_line_prefix_len(line);
@@ -349,8 +428,9 @@ fn fence_enter(text: &str, caret: usize, line: &str, le: usize) -> Option<SmartE
     let marker = FenceMarker {
         ch: '`',
         count: fence_len,
+        prefix: line[..prefix_len].to_string(),
     };
-    if has_closing_fence_below(text, le, marker) {
+    if has_closing_fence_below(text, le, &marker) {
         return None;
     }
     let prefix = &line[..prefix_len];
@@ -380,7 +460,7 @@ pub fn smart_enter(text: &str, sel: Selection) -> Option<SmartEdit> {
     let ls = line_start(text, caret);
     let le = line_end(text, caret);
     let line = &text[ls..le];
-    if let Some(edit) = fence_enter(text, caret, line, le) {
+    if let Some(edit) = fence_enter(text, ls, caret, line, le) {
         return Some(edit);
     }
     let prefix = parse_line_prefix(line)?;
