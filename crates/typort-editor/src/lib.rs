@@ -19,6 +19,7 @@ pub mod actions;
 pub mod block_render;
 pub mod code_block;
 pub mod context_menu;
+mod format_cmds;
 pub mod highlight;
 pub mod input;
 pub mod source_render;
@@ -27,10 +28,12 @@ pub mod wrapped_row;
 pub mod wrapped_text;
 
 pub use actions::{
-    Backspace, Delete, EDITOR_CONTEXT, End, Enter, Home, IndentLine, InsertLink, MoveDown,
-    MoveLeft, MoveRight, MoveUp, OutdentLine, Redo, SelectAll, SelectDown, SelectEnd, SelectHome,
-    SelectLeft, SelectRight, SelectUp, SetHeading, SetParagraph, ToggleBold, ToggleFocusMode,
-    ToggleItalic, ToggleSourceMode, ToggleTypewriterMode, Undo, key_bindings,
+    Backspace, ClearFormat, Copy, Cut, Delete, EDITOR_CONTEXT, End, Enter, Home, IndentLine,
+    InsertBulletList, InsertCodeBlock, InsertHr, InsertLink, InsertOrderedList, InsertQuote,
+    InsertTaskList, MoveDown, MoveLeft, MoveRight, MoveUp, OutdentLine, Paste, Redo, SelectAll,
+    SelectDown, SelectEnd, SelectHome, SelectLeft, SelectRight, SelectUp, SetHeading, SetParagraph,
+    ToggleBold, ToggleFocusMode, ToggleInlineCode, ToggleItalic, ToggleSourceMode,
+    ToggleStrikethrough, ToggleTypewriterMode, Undo, key_bindings,
 };
 pub use block_render::{
     RowDecorations, RowGutter, RowKind, RowVisual, SearchHighlights, VisualLine, VisualSpan,
