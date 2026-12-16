@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Typort desktop entry point.
 //!
 //! Boots the native GPUI application, registers the global file shortcuts and
@@ -6,6 +7,7 @@
 //! line. The editor-local shortcuts (`Mod+/` source toggle, undo/redo,
 //! `Mod+B/I/K/1..6/0`) come from [`typort_editor::key_bindings`].
 
+mod crash_log;
 mod file_ops;
 mod find_bar;
 mod palette;
@@ -43,6 +45,7 @@ actions!(
 );
 
 fn main() {
+    crash_log::install_panic_hook();
     let startup = file_ops::startup_document(std::env::args().skip(1));
 
     gpui_platform::application().run(move |cx: &mut App| {
@@ -362,6 +365,15 @@ mod tests {
         assert_eq!(workspace_source_toggle_keystroke(true), "cmd-/");
         assert_eq!(workspace_source_toggle_keystroke(false), "ctrl-/");
         assert_eq!(WORKSPACE_CONTEXT, "TyportWorkspace");
+    }
+
+    #[test]
+    fn crash_log_path_targets_crash_log_file() {
+        let path = crash_log::log_path();
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("crash.log")
+        );
     }
 
     #[test]

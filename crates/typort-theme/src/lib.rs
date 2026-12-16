@@ -76,7 +76,7 @@ impl ThemeMode {
 pub enum FontPlatform {
     /// macOS: `-apple-system` + `PingFang SC`, `SF Mono` + `Menlo`.
     MacOs,
-    /// Windows: `Segoe UI` + `Microsoft YaHei UI`, `Cascadia Mono` + `Consolas`.
+    /// Windows: `Segoe UI` + `Microsoft YaHei UI`, `Consolas` + `Cascadia Mono`.
     Windows,
     /// Linux (CI and secondary): Noto Sans / Noto Sans Mono fallbacks.
     Linux,
@@ -263,11 +263,15 @@ impl TypographyTokens {
     pub fn for_platform(platform: FontPlatform) -> Self {
         let (ui_font, ui_fallback_font, mono_font, mono_fallback_font) = match platform {
             FontPlatform::MacOs => ("-apple-system", "PingFang SC", "SF Mono", "Menlo"),
+            // `Consolas` ships with every Windows 10+ install (including
+            // bare Win10 boxes without the optional `Cascadia Mono` font), so
+            // it must be the primary code family, with Cascadia Mono only as
+            // an optional fallback.
             FontPlatform::Windows => (
                 "Segoe UI",
                 "Microsoft YaHei UI",
-                "Cascadia Mono",
                 "Consolas",
+                "Cascadia Mono",
             ),
             FontPlatform::Linux => (
                 "Noto Sans",

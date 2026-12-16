@@ -95,11 +95,14 @@ pub enum PaletteCommand {
     FileOpen,
     OpenFolder,
     FileSave,
+    /// Copy the platform crash-log path to the clipboard (low-frequency
+    /// diagnostic entry; lives in the command palette rather than chrome).
+    CopyCrashLogPath,
 }
 
 impl PaletteCommand {
     /// Canonical listing order (also used as the tie-break for equal scores).
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::ToggleSourceMode,
         Self::ToggleFocusMode,
         Self::ToggleTypewriterMode,
@@ -110,6 +113,7 @@ impl PaletteCommand {
         Self::FileOpen,
         Self::OpenFolder,
         Self::FileSave,
+        Self::CopyCrashLogPath,
     ];
 
     /// Chinese command label shown in the palette.
@@ -125,6 +129,7 @@ impl PaletteCommand {
             Self::FileOpen => "打开文件…",
             Self::OpenFolder => "打开文件夹…",
             Self::FileSave => "保存",
+            Self::CopyCrashLogPath => "复制崩溃日志路径",
         }
     }
 }
@@ -800,9 +805,13 @@ mod tests {
     #[test]
     fn rank_commands_returns_all_in_order_and_filters_by_label() {
         assert_eq!(rank_commands(""), PaletteCommand::ALL.to_vec());
-        assert_eq!(PaletteCommand::ALL.len(), 10);
+        assert_eq!(PaletteCommand::ALL.len(), 11);
 
         assert_eq!(rank_commands("主题"), vec![PaletteCommand::ToggleTheme]);
+        assert_eq!(
+            rank_commands("崩溃日志"),
+            vec![PaletteCommand::CopyCrashLogPath]
+        );
         assert_eq!(rank_commands("禅"), vec![PaletteCommand::ToggleZenMode]);
         assert_eq!(
             rank_commands("打"),
@@ -893,7 +902,7 @@ mod tests {
         assert_eq!(state.mode(), PaletteMode::Commands);
         assert_eq!(state.field_text(), ">");
         assert_eq!(state.query.as_str(), "");
-        assert_eq!(state.item_count(), 10);
+        assert_eq!(state.item_count(), 11);
         state.set_query("");
         assert_eq!(
             state.mode(),
@@ -917,7 +926,7 @@ mod tests {
         let mut state = PaletteState::new();
         state.open(PaletteMode::Commands, sample_files());
         assert_eq!(state.mode(), PaletteMode::Commands);
-        assert_eq!(state.item_count(), 10);
+        assert_eq!(state.item_count(), 11);
         state.set_query(">保存");
         assert_eq!(state.field_text(), ">保存");
         assert_eq!(state.query.as_str(), "保存");
@@ -928,7 +937,7 @@ mod tests {
         // Commands opened from Mod+Shift+P stay in command mode without `>`.
         state.set_query("");
         assert_eq!(state.mode(), PaletteMode::Commands);
-        assert_eq!(state.item_count(), 10);
+        assert_eq!(state.item_count(), 11);
     }
 
     #[test]
@@ -1007,10 +1016,10 @@ mod tests {
             Some(PaletteItem::Command(PaletteCommand::ALL[0]))
         );
         state.move_up();
-        assert_eq!(state.selected(), 9, "up from first wraps to last");
+        assert_eq!(state.selected(), 10, "up from first wraps to last");
         assert_eq!(
             state.selected_item(),
-            Some(PaletteItem::Command(PaletteCommand::FileSave))
+            Some(PaletteItem::Command(PaletteCommand::CopyCrashLogPath))
         );
         state.move_down();
         assert_eq!(state.selected(), 0, "down from last wraps to first");

@@ -701,9 +701,13 @@ fn build_text_runs(
     });
 
     let mut runs = Vec::with_capacity(visual.spans.len());
+    let mut covered = 0usize;
     for span in &visual.spans {
-        let span_start = span.range.start.min(line_len);
-        let span_end = span.range.end.min(line_len);
+        // Defensive: span boundaries are byte offsets; if projection ever
+        // produces an offset inside a multi-byte character, snap it back to a
+        // char boundary so GPUI never slices text mid-character.
+        let span_start = snap_char_boundary(text, span.range.start.min(line_len));
+        let span_end = snap_char_boundary(text, span.range.end.min(line_len));
         if span_end <= span_start {
             continue;
         }
@@ -754,18 +758,21 @@ fn build_text_runs(
                 underline,
                 strikethrough,
             });
+            covered += end - start;
         }
     }
-    if runs.is_empty() && !visual.text.is_empty() {
-        // Defensive fallback: never drop text even if spans are missing.
-        runs.push(TextRun {
-            len: visual.text.len(),
+    if !visual.text.is_empty() && covered != line_len {
+        // Defensive fallback: never hand GPUI runs that do not cover the whole
+        // line (stale/mid-UTF-8 span ranges would shift or drop text). Draw
+        // the line with one plain run covering every byte instead.
+        return vec![TextRun {
+            len: line_len,
             font: font_for(theme, false, theme.typography.font_weight_regular, false),
             color: to_hsla(theme.text_primary),
             background_color: None,
             underline: None,
             strikethrough: None,
-        });
+        }];
     }
     runs
 }
@@ -1492,5 +1499,75 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s.kind, InlineKind::InlineCode))
         );
+    }
+
+    #[test]
+    fn build_text_runs_snaps_mid_character_spans_to_boundaries() {
+        let theme = theme();
+        let base = TextStyle::from_kind(StyleKind::Plain, &theme);
+        let bold = TextStyle::from_kind(StyleKind::Bold, &theme);
+        let span = |range: Range<usize>, color: Color| VisualSpan {
+            range,
+            color,
+            weight: base.weight,
+            italic: false,
+            strikethrough: false,
+            underline: false,
+            background: None,
+            mono: false,
+        };
+        // "中文a": 中 = 0..3, 文 = 3..6, a = 6..7. Spans split inside both CJK
+        // characters (0..1 and 1..4) must be snapped back to char boundaries.
+        let visual = VisualLine {
+            text: "中文a".to_owned(),
+            range: 0..7,
+            font_size: theme.typography.font_size_body,
+            line_height: theme.typography.line_height_body,
+            spans: vec![
+                span(0..1, bold.color),
+                span(1..4, base.color),
+                span(4..7, bold.color),
+            ],
+        };
+        let runs = build_text_runs(&visual, &RowDecorations::default(), &theme);
+        assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), 7);
+        let mut offset = 0;
+        for run in &runs {
+            assert!(run.len > 0);
+            assert!(visual.text.is_char_boundary(offset));
+            offset += run.len;
+            assert!(
+                visual.text.is_char_boundary(offset),
+                "run boundary {offset} splits a UTF-8 character"
+            );
+        }
+        assert_eq!(offset, visual.text.len());
+    }
+
+    #[test]
+    fn build_text_runs_falls_back_when_spans_leave_gaps() {
+        let theme = theme();
+        let base = TextStyle::from_kind(StyleKind::Plain, &theme);
+        // Spans that collapse after boundary snapping leave the line
+        // uncovered; the renderer must fall back to one plain full-line run.
+        let visual = VisualLine {
+            text: "中文".to_owned(),
+            range: 0..6,
+            font_size: theme.typography.font_size_body,
+            line_height: theme.typography.line_height_body,
+            spans: vec![VisualSpan {
+                range: 0..1,
+                color: base.color,
+                weight: base.weight,
+                italic: false,
+                strikethrough: false,
+                underline: false,
+                background: None,
+                mono: false,
+            }],
+        };
+        let runs = build_text_runs(&visual, &RowDecorations::default(), &theme);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].len, 6);
     }
 }
