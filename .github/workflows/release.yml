@@ -190,9 +190,12 @@ jobs:
           MimeType=text/markdown;
           EOF
           tar -czf typort-linux-x64.tar.gz -C target/release typort -C "$stage" share
-          tar -tzf typort-linux-x64.tar.gz | grep -qx 'typort'
-          tar -tzf typort-linux-x64.tar.gz | grep -qx 'share/applications/typort.desktop'
-          tar -tzf typort-linux-x64.tar.gz | grep -qx 'share/icons/hicolor/256x256/apps/typort.png'
+          # Capture the listing first: `tar | grep -q` closes the pipe as soon as
+          # the first entry matches, which trips pipefail with tar's write error.
+          listing="$(tar -tzf typort-linux-x64.tar.gz)"
+          grep -qx 'typort' <<< "$listing"
+          grep -qx 'share/applications/typort.desktop' <<< "$listing"
+          grep -qx 'share/icons/hicolor/256x256/apps/typort.png' <<< "$listing"
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
@@ -205,7 +208,8 @@ jobs:
           # mark is already compiled into the binary by app_icon.rs; the
           # bundle icon for a future .app wrapper lives in assets/icons/typort.icns.
           tar -czf typort-macos-arm64.tar.gz -C target/release typort
-          tar -tzf typort-macos-arm64.tar.gz | grep -qx 'typort'
+          listing="$(tar -tzf typort-macos-arm64.tar.gz)"
+          grep -qx 'typort' <<< "$listing"
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
