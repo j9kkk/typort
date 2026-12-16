@@ -172,8 +172,27 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = "x86_64"
           test -f target/release/typort
-          tar -czf typort-linux-x64.tar.gz -C target/release typort
+          # Desktop integration (launcher entry + 256px hicolor icon) ships
+          # nested under share/, so the archive root stays the single `typort`
+          # binary the online updater extracts by name.
+          stage="$(mktemp -d)"
+          install -d "$stage/share/applications" "$stage/share/icons/hicolor/256x256/apps"
+          install -m 0644 assets/icons/typort-256.png "$stage/share/icons/hicolor/256x256/apps/typort.png"
+          cat > "$stage/share/applications/typort.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Typort
+          Comment=极简 Markdown 编辑器
+          Exec=typort %F
+          Icon=typort
+          Terminal=false
+          Categories=Office;TextEditor;
+          MimeType=text/markdown;
+          EOF
+          tar -czf typort-linux-x64.tar.gz -C target/release typort -C "$stage" share
           tar -tzf typort-linux-x64.tar.gz | grep -qx 'typort'
+          tar -tzf typort-linux-x64.tar.gz | grep -qx 'share/applications/typort.desktop'
+          tar -tzf typort-linux-x64.tar.gz | grep -qx 'share/icons/hicolor/256x256/apps/typort.png'
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
@@ -182,6 +201,9 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = "arm64"
           test -f target/release/typort
+          # Bare executable at the archive root (updater contract). The brand
+          # mark is already compiled into the binary by app_icon.rs; the
+          # bundle icon for a future .app wrapper lives in assets/icons/typort.icns.
           tar -czf typort-macos-arm64.tar.gz -C target/release typort
           tar -tzf typort-macos-arm64.tar.gz | grep -qx 'typort'
 
@@ -196,6 +218,9 @@ jobs:
           if (-not (Test-Path 'target/release/typort.exe')) {
             throw 'target/release/typort.exe not found'
           }
+          # The brand icon is compiled into typort.exe by build.rs (winresource),
+          # so the zip stays root-only: a single typort.exe entry, exactly what
+          # the online updater extracts.
           Compress-Archive -Path 'target/release/typort.exe' -DestinationPath 'typort-windows-x64.zip' -Force
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path 'typort-windows-x64.zip'))
@@ -255,11 +280,21 @@ jobs:
           with zipfile.ZipFile("typort-windows-x64.zip") as z:
               names = z.namelist()
               assert "typort.exe" in names, f"zip root missing typort.exe: {names}"
+              assert all(n == "typort.exe" for n in names), f"unexpected zip entries: {names}"
 
           for name in ("typort-macos-arm64.tar.gz", "typort-linux-x64.tar.gz"):
               with tarfile.open(name, "r:gz") as t:
                   names = t.getnames()
                   assert "typort" in names, f"{name} root missing typort: {names}"
+
+          # Linux desktop integration may only live nested under share/, never
+          # beside the root `typort` binary (tarfile strips trailing slashes
+          # from directory entries, so `share` itself is an allowed name).
+          with tarfile.open("typort-linux-x64.tar.gz", "r:gz") as t:
+              extras = [n for n in t.getnames() if n != "typort"]
+              assert all(n == "share" or n.startswith("share/") for n in extras), (
+                  f"unexpected tar entries: {extras}"
+              )
 
           print("Archive root contents match updater contract")
           PY

@@ -2,9 +2,11 @@
 //!
 //! A concise centered card that surfaces the running version, the GitHub
 //! repository, a one-click "打开日志目录" entry (`OpenLogDir`) and a
-//! "检查更新" button (`CheckForUpdates`). Every surface uses the global 1px
-//! [`ThemeTokens::border_width`] border, [`ThemeTokens::radius_panel`] radius
-//! and shared focus-ring tokens — no component-specific border/radius values.
+//! "检查更新" button (`CheckForUpdates`). The header leads with the embedded
+//! 48×48 brand mark ([`crate::app_icon::render_brand_icon`]); every surface
+//! uses the global 1px [`ThemeTokens::border_width`] border,
+//! [`ThemeTokens::radius_panel`] radius and shared focus-ring tokens — no
+//! component-specific border/radius values.
 
 use gpui::prelude::*;
 use gpui::{
@@ -13,6 +15,7 @@ use gpui::{
 };
 use typort_theme::{Color, ThemeTokens};
 
+use crate::app_icon::{self, ABOUT_DIALOG_ICON_SIZE};
 use crate::crash_log::log_path;
 use crate::workspace::{OVERLAY_CONTEXT, WorkspaceView};
 
@@ -185,11 +188,12 @@ pub fn render_about_dialog(
     let muted = hsla(theme.text_secondary);
     let primary = hsla(theme.text_primary);
 
-    let header = div()
+    let identity = div()
         .flex()
-        .items_start()
-        .justify_between()
-        .gap(px(spacing.md))
+        .items_center()
+        .gap(px(spacing.sm))
+        .min_w(px(0.0))
+        .child(app_icon::render_brand_icon(px(ABOUT_DIALOG_ICON_SIZE)))
         .child(
             div()
                 .flex()
@@ -209,7 +213,14 @@ pub fn render_about_dialog(
                         .text_color(muted)
                         .child(format!("{ABOUT_TAGLINE} · {}", info.version)),
                 ),
-        )
+        );
+
+    let header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spacing.md))
+        .child(identity)
         .child(dialog_button(
             theme,
             "about-close",
@@ -412,5 +423,29 @@ mod tests {
         assert_eq!(OPEN_LOG_DIR_LABEL, "打开日志目录");
         assert_eq!(CHECK_UPDATES_LABEL, "检查更新");
         assert_eq!(CLOSE_LABEL, "关闭");
+    }
+
+    #[test]
+    fn about_header_leads_with_embedded_48px_brand_icon() {
+        use gpui::px;
+
+        assert_eq!(ABOUT_DIALOG_ICON_SIZE, 48.0);
+        // 48px resolves to the embedded 256×256 PNG, never a runtime file.
+        let image = app_icon::brand_icon_image(px(ABOUT_DIALOG_ICON_SIZE));
+        assert_eq!(image.format, gpui::ImageFormat::Png);
+        assert_eq!(image.bytes, app_icon::BRAND_ICON_LARGE_PNG);
+
+        // Structural canary: the icon sits inside the header identity group
+        // (left of the title/tagline column, before the 关闭 button).
+        let source = include_str!("about_dialog.rs");
+        let identity = source.find("let identity = div()").expect("identity row");
+        let icon = source
+            .find("app_icon::render_brand_icon(px(ABOUT_DIALOG_ICON_SIZE))")
+            .expect("about dialog must render the embedded brand icon");
+        let header = source.find("let header = div()").expect("header row");
+        let close = source
+            .find("\"about-close\"")
+            .expect("close button missing from header");
+        assert!(identity < icon && icon < header && header < close);
     }
 }
