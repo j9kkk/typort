@@ -9,7 +9,7 @@
 
 Typort 以纯文本 Markdown 为唯一真相源（Single Source of Truth），在编辑画布中直接完成「所见即所得式」实时排版：光标离开语法后自动折叠标记，光标或选区进入时立即展开原始语法；`Mod+/` 在实时预览与源码模式之间瞬时切换，光标偏移与滚动位置保持不变。全部界面与排版由 Rust + `gpui 0.3` 原生绘制，不使用任何 WebView。
 
-> 当前版本 **v0.1.0**：里程碑 **M1 + M2 已完成**，M3 / M4 规划中（详见 [docs/ROADMAP.md](docs/ROADMAP.md)）。
+> 当前版本 **v0.1.1**：里程碑 **M1 + M2 已完成**，M3 / M4 规划中（详见 [docs/ROADMAP.md](docs/ROADMAP.md)）。
 
 ---
 

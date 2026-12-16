@@ -102,7 +102,11 @@ fn release_tag_parsing_requires_v_prefix_and_semver() {
     assert_eq!(parse_release_version("v1.2"), None, "incomplete semver");
     assert_eq!(parse_release_version("release-1"), None);
     assert_eq!(parse_release_version(""), None);
-    assert_eq!(current_version(), Version::new(0, 1, 0));
+    assert_eq!(
+        current_version(),
+        Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+        "current_version must track workspace package version"
+    );
 }
 
 #[test]

@@ -5322,7 +5322,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "typort-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "gpui",
@@ -5342,7 +5342,7 @@ dependencies = [
 
 [[package]]
 name = "typort-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "regex",
  "ropey",
@@ -5350,7 +5350,7 @@ dependencies = [
 
 [[package]]
 name = "typort-editor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gpui",
  "syntect",
@@ -5360,7 +5360,7 @@ dependencies = [
 
 [[package]]
 name = "typort-theme"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "uds_windows"
