@@ -190,8 +190,268 @@ fn line_content_bounds(text: &str, pos: usize) -> (usize, usize) {
     }
 }
 
-/// Enter on a list/quote line: continue the marker, or exit the block when the
-/// current list/quote item has no content.
+/// Byte length of the leading indent + blockquote prefix permitted before a
+/// fenced code block marker (`^\s*(?:>\s*)*`).
+fn fence_line_prefix_len(line: &str) -> usize {
+    let mut pos = 0usize;
+    while let Some(ch) = line[pos..].chars().next() {
+        if ch.is_whitespace() {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    loop {
+        if line[pos..].starts_with('>') {
+            pos += 1;
+            while let Some(ch) = line[pos..].chars().next() {
+                if ch.is_whitespace() {
+                    pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// A fenced code block marker run (` ``` ` or `~~~`) together with the
+/// indent/quote prefix it was written under; closing fences must reuse the
+/// same prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FenceMarker {
+    ch: char,
+    count: usize,
+    prefix: String,
+}
+
+fn parse_fence_marker_line(line: &str) -> Option<FenceMarker> {
+    let prefix_len = fence_line_prefix_len(line);
+    let rest = &line[prefix_len..];
+    let ch = rest.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = rest.chars().take_while(|&c| c == ch).count();
+    if count < 3 {
+        return None;
+    }
+    let info = &rest[count..];
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
+    Some(FenceMarker {
+        ch,
+        count,
+        prefix: line[..prefix_len].to_string(),
+    })
+}
+
+fn is_fence_close_for(line: &str, marker: &FenceMarker) -> bool {
+    let prefix_len = fence_line_prefix_len(line);
+    if line[..prefix_len] != marker.prefix {
+        return false;
+    }
+    let rest = &line[prefix_len..];
+    let count = rest.chars().take_while(|&c| c == marker.ch).count();
+    count > 0 && count >= marker.count && rest[count..].trim().is_empty()
+}
+
+/// Fence state just before the line starting at `limit`: `Some` when that line
+/// sits inside an open fence body or is its closing fence.
+fn fence_open_before_line(text: &str, limit: usize) -> Option<FenceMarker> {
+    let mut pos = 0usize;
+    let mut open: Option<FenceMarker> = None;
+    while pos < limit {
+        let (content_end, next_start) = line_content_bounds(text, pos);
+        let line = &text[pos..content_end];
+        match &open {
+            Some(marker) => {
+                if is_fence_close_for(line, marker) {
+                    open = None;
+                }
+            }
+            None => {
+                if let Some(marker) = parse_fence_marker_line(line) {
+                    open = Some(marker);
+                }
+            }
+        }
+        if next_start <= pos {
+            break;
+        }
+        pos = next_start;
+    }
+    open
+}
+
+/// True when `offset` sits in the body of a fenced code block (between its
+/// opening and closing fence lines), so inline auto-pairing must stay off.
+fn offset_inside_code_fence(text: &str, offset: usize) -> bool {
+    let offset = offset.min(text.len());
+    let mut pos = 0usize;
+    let mut open: Option<FenceMarker> = None;
+    loop {
+        let (content_end, next_start) = line_content_bounds(text, pos);
+        let line = &text[pos..content_end];
+        // A final line without a trailing terminator still owns the byte offset
+        // at `content_end`; `next_start == pos` must not fabricate an extra
+        // ghost line inside the fence.
+        let has_terminator = next_start > content_end;
+        let contains = if has_terminator {
+            offset >= pos && offset < next_start
+        } else {
+            offset >= pos && offset <= content_end
+        };
+        match &open {
+            Some(marker) => {
+                if is_fence_close_for(line, marker) {
+                    if contains {
+                        return false;
+                    }
+                    open = None;
+                } else if contains {
+                    return true;
+                }
+            }
+            None => {
+                if let Some(marker) = parse_fence_marker_line(line) {
+                    if contains {
+                        return false;
+                    }
+                    open = Some(marker);
+                } else if contains {
+                    return false;
+                }
+            }
+        }
+        if !has_terminator || next_start <= pos {
+            return false;
+        }
+        pos = next_start;
+    }
+}
+
+/// Line terminator to reuse for edits at the end of the line whose content
+/// ends at `le`: the document's own CRLF/LF style.
+fn preferred_line_ending(text: &str, le: usize) -> &'static str {
+    if text[le..].starts_with("\r\n") {
+        "\r\n"
+    } else if text[le..].starts_with('\n') {
+        "\n"
+    } else if text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn has_closing_fence_below(text: &str, le: usize, marker: &FenceMarker) -> bool {
+    let mut pos = if text[le..].starts_with("\r\n") {
+        le + 2
+    } else if text[le..].starts_with('\n') {
+        le + 1
+    } else {
+        return false;
+    };
+    let mut lines: Vec<&str> = Vec::new();
+    loop {
+        let (content_end, next_start) = line_content_bounds(text, pos);
+        lines.push(&text[pos..content_end]);
+        if next_start <= pos {
+            break;
+        }
+        pos = next_start;
+    }
+    // Pair complete fence blocks below from the bottom up; a leftover bare
+    // closing fence above all pairs is the only thing that means the opener
+    // already has its own closing fence.
+    let mut pending_close: Option<FenceMarker> = None;
+    for line in lines.iter().rev() {
+        let Some(parsed) = parse_fence_marker_line(line) else {
+            continue;
+        };
+        match &pending_close {
+            Some(close_marker) => {
+                if parsed.ch == close_marker.ch
+                    && parsed.count <= close_marker.count
+                    && parsed.prefix == close_marker.prefix
+                {
+                    pending_close = None;
+                }
+            }
+            None => {
+                if is_fence_close_for(line, &parsed) {
+                    pending_close = Some(parsed);
+                }
+            }
+        }
+    }
+    match pending_close {
+        Some(close_marker) => {
+            close_marker.ch == marker.ch
+                && close_marker.count >= marker.count
+                && close_marker.prefix == marker.prefix
+        }
+        None => false,
+    }
+}
+
+/// Enter at the end of a fence opener line (` ``` ` / ` ```bash `, with
+/// optional indent or quote prefix) auto-closes the block when no matching
+/// closing fence exists below, leaving the caret on the blank code line.
+fn fence_enter(text: &str, ls: usize, caret: usize, line: &str, le: usize) -> Option<SmartEdit> {
+    if caret != le {
+        return None;
+    }
+    // A line inside an open fence body or on its closing fence is never a new
+    // opener, even when it consists of nothing but backticks.
+    if fence_open_before_line(text, ls).is_some() {
+        return None;
+    }
+    let prefix_len = fence_line_prefix_len(line);
+    let rest = &line[prefix_len..];
+    let fence_len = rest.chars().take_while(|&c| c == '`').count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = &rest[fence_len..];
+    if !info
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+    {
+        return None;
+    }
+    let marker = FenceMarker {
+        ch: '`',
+        count: fence_len,
+        prefix: line[..prefix_len].to_string(),
+    };
+    if has_closing_fence_below(text, le, &marker) {
+        return None;
+    }
+    let prefix = &line[..prefix_len];
+    let eol = preferred_line_ending(text, le);
+    let mut inserted = String::with_capacity(eol.len() * 2 + prefix.len() * 2 + fence_len);
+    inserted.push_str(eol);
+    inserted.push_str(prefix);
+    inserted.push_str(eol);
+    inserted.push_str(prefix);
+    for _ in 0..fence_len {
+        inserted.push('`');
+    }
+    let caret_after = caret + eol.len() + prefix.len();
+    Some(SmartEdit {
+        op: EditOp::insert(caret, inserted),
+        selection: Selection::collapsed(caret_after),
+    })
+}
+
+/// Enter on a list/quote line: continue the marker, exit an empty item, or
+/// auto-close a fenced code block opener.
 pub fn smart_enter(text: &str, sel: Selection) -> Option<SmartEdit> {
     if !sel.is_collapsed() {
         return None;
@@ -200,6 +460,9 @@ pub fn smart_enter(text: &str, sel: Selection) -> Option<SmartEdit> {
     let ls = line_start(text, caret);
     let le = line_end(text, caret);
     let line = &text[ls..le];
+    if let Some(edit) = fence_enter(text, ls, caret, line, le) {
+        return Some(edit);
+    }
     let prefix = parse_line_prefix(line)?;
     let content_start = ls + prefix.prefix_end;
     if caret < content_start {
@@ -374,12 +637,27 @@ pub fn smart_backspace(text: &str, sel: Selection) -> Option<SmartEdit> {
         text[caret..].chars().next(),
     ) && pair_for_open(open) == Some(close)
     {
-        let start = caret - open.len_utf8();
-        let end = caret + close.len_utf8();
-        return Some(SmartEdit {
-            op: EditOp::delete(start..end),
-            selection: Selection::collapsed(start),
-        });
+        // Only an exactly-two-long backtick run is an empty inline-code pair:
+        // a longer fence run (` ``` `) deletes one character at a time so
+        // backspacing never leaps over a character and leaves an orphan
+        // backtick behind.
+        let empty_backtick_pair = open != '`' || {
+            let before = text[..caret]
+                .bytes()
+                .rev()
+                .take_while(|b| *b == b'`')
+                .count();
+            let after = text[caret..].bytes().take_while(|b| *b == b'`').count();
+            before == 1 && after == 1
+        };
+        if empty_backtick_pair {
+            let start = caret - open.len_utf8();
+            let end = caret + close.len_utf8();
+            return Some(SmartEdit {
+                op: EditOp::delete(start..end),
+                selection: Selection::collapsed(start),
+            });
+        }
     }
 
     let ls = line_start(text, caret);
@@ -409,6 +687,39 @@ pub fn smart_backspace(text: &str, sel: Selection) -> Option<SmartEdit> {
     Some(SmartEdit {
         op: EditOp::delete(ls..le),
         selection: Selection::collapsed(ls),
+    })
+}
+
+/// Backtick-specific pairing. A run of consecutive backticks must never grow
+/// past what the user actually typed (typing the third backtick of a fence
+/// must not append a fourth), and backticks inside a fenced code block are
+/// always inserted verbatim so code never gets inline-code pairs.
+fn auto_pair_backtick(text: &str, caret: usize) -> Option<SmartEdit> {
+    if offset_inside_code_fence(text, caret) {
+        return None;
+    }
+    let run_before = text[..caret]
+        .bytes()
+        .rev()
+        .take_while(|b| *b == b'`')
+        .count();
+    if text[caret..].starts_with('`') {
+        // Step over an auto-inserted or already written closing backtick
+        // instead of doubling it: `` `|` `` -> `` ``| `` and the third
+        // backtick of `` ``|` `` absorbs the stray closer -> `` ```| ``.
+        return Some(SmartEdit {
+            op: EditOp::insert(caret, ""),
+            selection: Selection::collapsed(caret + 1),
+        });
+    }
+    if run_before >= 1 {
+        // Continuing a backtick run: type exactly one backtick (default path).
+        return None;
+    }
+    // First backtick of a run opens an inline-code pair: `` `|` ``.
+    Some(SmartEdit {
+        op: EditOp::insert(caret, "``"),
+        selection: Selection::collapsed(caret + 1),
     })
 }
 
@@ -445,6 +756,9 @@ pub fn auto_pair_char(text: &str, sel: Selection, ch: char) -> Option<SmartEdit>
     }
 
     let caret = head;
+    if ch == '`' {
+        return auto_pair_backtick(text, caret);
+    }
     let next = text[caret..].chars().next();
     if is_pair_closer(ch) && next == Some(ch) {
         return Some(SmartEdit {
