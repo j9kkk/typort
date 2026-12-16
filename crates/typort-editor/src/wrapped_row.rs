@@ -371,13 +371,7 @@ impl Element for RowElement {
         // Independent top info bar of a fenced code block. Painted above the
         // code body by code_block so long code lines never touch the label.
         if let Some(header) = &visual.code_header {
-            header.paint(
-                bounds,
-                visual.border_width,
-                rendered.header_label.as_ref(),
-                window,
-                cx,
-            );
+            header.paint(bounds, visual, rendered.header_label.as_ref(), window, cx);
         }
 
         // Source-mode line number gutter. Painted once at the row top so soft

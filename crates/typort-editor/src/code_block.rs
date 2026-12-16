@@ -9,7 +9,7 @@
 
 use std::ops::Range;
 
-use gpui::{App, Bounds, Pixels, ShapedLine, TextAlign, Window, fill, point, px, size};
+use gpui::{App, Bounds, Corners, Pixels, ShapedLine, TextAlign, Window, fill, point, px, size};
 use typort_core::{BlockKind, BlockNode, ProjectedBlock};
 use typort_theme::{Color, ThemeTokens};
 
@@ -37,9 +37,25 @@ pub struct CodeBlockHeader {
     /// Pixel height of one caption line.
     pub line_height: f32,
     pub color: Color,
+    /// Intended band color. It defaults to the same token as the rounded row
+    /// frame (`syntax_code_block_bg`), so [`CodeBlockHeader::band_fill`]
+    /// normally emits no fill at all.
     pub background: Color,
     pub divider: Color,
     pub divider_width: f32,
+}
+
+/// A header-band fill emitted only when the band owns a color distinct from
+/// the rounded row frame behind it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeaderBandFill {
+    pub color: Color,
+    /// Inner top corner radius matching the rounded row frame
+    /// (`radius - border_width`, clamped at zero).
+    pub top_radius: f32,
+    /// The band always sits flush on the body below, so bottom corners stay
+    /// square and the fill never leaks above the top border.
+    pub bottom_radius: f32,
 }
 
 impl CodeBlockHeader {
@@ -68,18 +84,45 @@ impl CodeBlockHeader {
         border_width + self.height
     }
 
-    /// Paint the independent info bar: band background, divider line and the
-    /// right-aligned language label. The band occupies
+    /// Decide whether the header band paints its own background fill.
+    ///
+    /// The code block's rounded row frame already fills the whole row,
+    /// header band included, with `row_background`. When the header shares
+    /// that color (the default: both use `syntax_code_block_bg`) the band must
+    /// not repaint it: a second fill would square off the frame's rounded top
+    /// corners and, because focus mode dims every color token including this
+    /// one, alpha-blend translucent band pixels twice over the body. A
+    /// distinct header color is only painted on the frame's inner top corners.
+    pub fn band_fill(
+        &self,
+        row_background: Option<Color>,
+        radius: f32,
+        border_width: f32,
+    ) -> Option<HeaderBandFill> {
+        if row_background == Some(self.background) {
+            return None;
+        }
+        Some(HeaderBandFill {
+            color: self.background,
+            top_radius: (radius - border_width).max(0.0),
+            bottom_radius: 0.0,
+        })
+    }
+
+    /// Paint the independent info bar: optional band background (only when
+    /// [`Self::band_fill`] says the band differs from the row frame), divider
+    /// line and the right-aligned language label. The band occupies
     /// `[row.y + border_width, row.y + border_width + height]`, above the code
     /// body, so code lines can never overlap the label.
     pub fn paint(
         &self,
         row_bounds: Bounds<Pixels>,
-        border_width: f32,
+        visual: &RowVisual,
         label: Option<&ShapedLine>,
         window: &mut Window,
         cx: &mut App,
     ) {
+        let border_width = visual.border_width;
         let inner_left = px(row_bounds.origin.x.as_f32() + border_width);
         let inner_right =
             px(row_bounds.origin.x.as_f32() + row_bounds.size.width.as_f32() - border_width);
@@ -87,13 +130,25 @@ impl CodeBlockHeader {
         let top = px(row_bounds.origin.y.as_f32() + border_width);
         let divider_width = px(self.divider_width);
         let bar_height = (self.height - self.divider_width).max(0.0);
-        window.paint_quad(fill(
-            Bounds::new(
-                point(inner_left, top),
-                size(px(inner_width), px(bar_height)),
-            ),
-            to_hsla(self.background),
-        ));
+        if let Some(band) = self.band_fill(visual.background, visual.radius, border_width) {
+            let top_radius = px(band.top_radius);
+            let bottom_radius = px(band.bottom_radius);
+            window.paint_quad(
+                fill(
+                    Bounds::new(
+                        point(inner_left, top),
+                        size(px(inner_width), px(bar_height)),
+                    ),
+                    to_hsla(band.color),
+                )
+                .corner_radii(Corners {
+                    top_left: top_radius,
+                    top_right: top_radius,
+                    bottom_left: bottom_radius,
+                    bottom_right: bottom_radius,
+                }),
+            );
+        }
         if self.divider_width > 0.0 {
             window.paint_quad(fill(
                 Bounds::new(
@@ -337,5 +392,73 @@ mod tests {
                 .text
                 .contains("https://example.com/very/long")
         );
+    }
+
+    #[test]
+    fn header_band_never_repaints_background_shared_with_rounded_frame() {
+        let theme = theme();
+        let text = "```rust\nfn main() {}\n```";
+        let (ast, projected) = project(text, Selection::collapsed(1000));
+        let visual = build_code_block_visual(&projected[0], &ast.blocks[0], &theme);
+        let header = visual.code_header.as_ref().expect("language header");
+        // The rounded row frame already fills the whole row, header band
+        // included, with the exact same token the header carries.
+        assert_eq!(visual.background, Some(theme.syntax_code_block_bg));
+        assert_eq!(header.background, theme.syntax_code_block_bg);
+        assert_eq!(visual.radius, theme.radius_control);
+        assert_eq!(
+            header.band_fill(visual.background, visual.radius, visual.border_width),
+            None,
+            "same-color band must not repaint over the rounded frame corners"
+        );
+    }
+
+    #[test]
+    fn header_band_stays_fill_free_under_focus_mode_dimming() {
+        let theme = theme();
+        let text = "```rust\nfn main() {}\n```";
+        let (ast, projected) = project(text, Selection::collapsed(1000));
+        let mut visual = build_code_block_visual(&projected[0], &ast.blocks[0], &theme);
+        // Focus mode scales both the row background and the header background
+        // by the same dim factor; a band fill would double-blend the alpha.
+        assert!(theme.focus_dim_opacity < 1.0);
+        crate::block_render::apply_focus_dim(&mut visual, theme.focus_dim_opacity);
+        let header = visual.code_header.as_ref().expect("language header");
+        assert_eq!(visual.background, Some(header.background));
+        assert!(
+            header
+                .band_fill(visual.background, visual.radius, visual.border_width)
+                .is_none(),
+            "dimmed focus-mode band must not be painted a second time"
+        );
+    }
+
+    #[test]
+    fn distinct_header_color_fills_only_inner_top_corners() {
+        let theme = theme();
+        let mut header = CodeBlockHeader::new("rust", &theme);
+        header.background = theme.syntax_keyword;
+        assert_ne!(header.background, theme.syntax_code_block_bg);
+        let band = header
+            .band_fill(
+                Some(theme.syntax_code_block_bg),
+                theme.radius_control,
+                theme.border_width,
+            )
+            .expect("distinct header color owns a band fill");
+        assert_eq!(band.color, theme.syntax_keyword);
+        assert_eq!(band.top_radius, theme.radius_control - theme.border_width);
+        assert_eq!(band.bottom_radius, 0.0);
+        // A frame without a background cannot absorb the band color either.
+        assert!(
+            header
+                .band_fill(None, theme.radius_control, theme.border_width)
+                .is_some()
+        );
+        // Squeezed radii clamp to zero instead of going negative.
+        let squeezed = header
+            .band_fill(Some(theme.bg), 0.5, theme.border_width)
+            .expect("band fill");
+        assert_eq!(squeezed.top_radius, 0.0);
     }
 }
