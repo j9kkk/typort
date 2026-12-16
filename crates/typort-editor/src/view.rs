@@ -16,7 +16,7 @@ use gpui::{
     ElementInputHandler, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId,
     InspectorElementId, KeyDownEvent, LayoutId, ListAlignment, ListOffset, ListState, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Subscription, Window,
-    anchored, deferred, div, list, point, px, size,
+    anchored, deferred, div, list, px, size,
 };
 use typort_core::{
     BlockKind, BlockNode, ByteOffset, DocumentAst, EditOp, InlineKind, InlineSpan, ProjectedBlock,
@@ -31,15 +31,13 @@ use crate::actions::{
     SelectLeft, SelectRight, SelectUp, SetHeading, SetParagraph, ToggleBold, ToggleFocusMode,
     ToggleItalic, ToggleSourceMode, ToggleTypewriterMode, Undo,
 };
-use crate::block_render::{
-    LayoutCache, RowDecorations, RowElement, RowGeometry, RowKind, RowVisual, apply_focus_dim,
-    to_hsla, to_rgba,
-};
+use crate::block_render::{RowDecorations, RowKind, RowVisual, apply_focus_dim, to_rgba};
 use crate::context_menu::{
     ContextMenuAction, ContextMenuChecked, ContextMenuController, render_context_menu,
 };
 use crate::input::{ImeComposition, ImeState};
 use crate::source_render::{build_source_row_visual, search_highlights_for_source_line};
+use crate::wrapped_text::{LayoutCache, RowElement, RowGeometry};
 
 /// Rendering mode of the editor canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1599,30 +1597,7 @@ impl EditorView {
             let offset = if row.lines.is_empty() {
                 row.fallback_offset
             } else {
-                let px_x = point.x.as_f32();
-                let mut chosen = &row.lines[0];
-                let mut chosen_distance = f32::MAX;
-                for line in &row.lines {
-                    let top = line.origin.y.as_f32();
-                    let bottom = top + line.line_height.as_f32();
-                    let distance = if py < top {
-                        top - py
-                    } else if py > bottom {
-                        py - bottom
-                    } else {
-                        0.0
-                    };
-                    if distance < chosen_distance {
-                        chosen_distance = distance;
-                        chosen = line;
-                    }
-                }
-                let local_x = (px_x - chosen.origin.x.as_f32()).max(0.0);
-                let index = chosen
-                    .shaped
-                    .closest_index_for_x(px(local_x))
-                    .min(chosen.display_range.len());
-                let display_offset = chosen.display_range.start + index;
+                let display_offset = row.display_offset_for_point(point)?;
                 match row.kind {
                     RowKind::LiveBlock(block_index) => self
                         .state
@@ -1679,15 +1654,8 @@ impl EditorView {
                     return None;
                 }
                 let display = projected.offset_map.buffer_to_display(offset);
-                if let Some(line) = line_for_display(row, display) {
-                    let local = display
-                        .saturating_sub(line.display_range.start)
-                        .min(line.display_range.len());
-                    let x = line.origin.x + line.shaped.x_for_index(local);
-                    return Some(Bounds::new(
-                        point(x, line.origin.y),
-                        size(px(1.0), line.line_height),
-                    ));
+                if let Some(bounds) = row.caret_bounds_for_display(display) {
+                    return Some(bounds);
                 }
                 Some(Bounds::new(
                     row.bounds.origin,
@@ -1699,13 +1667,7 @@ impl EditorView {
                 if offset < lr.start || offset > lr.end {
                     return None;
                 }
-                let line = row.lines.first()?;
-                let local = (offset - lr.start).min(line.display_range.len());
-                let x = line.origin.x + line.shaped.x_for_index(local);
-                Some(Bounds::new(
-                    point(x, line.origin.y),
-                    size(px(1.0), line.line_height),
-                ))
+                row.caret_bounds_for_display(offset - lr.start)
             }
         }
     }
@@ -2095,25 +2057,6 @@ impl Focusable for EditorView {
 
 impl EventEmitter<EditorEvent> for EditorView {}
 
-fn line_for_display(
-    row: &RowGeometry,
-    display: usize,
-) -> Option<&crate::block_render::LineGeometry> {
-    row.lines
-        .iter()
-        .find(|line| display >= line.display_range.start && display <= line.display_range.end)
-        .or_else(|| {
-            // Clamp to the nearest line for offsets at row boundaries.
-            row.lines.iter().min_by_key(|line| {
-                if display < line.display_range.start {
-                    line.display_range.start - display
-                } else {
-                    display.saturating_sub(line.display_range.end)
-                }
-            })
-        })
-}
-
 impl Render for EditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.layout_cache.clear();
@@ -2147,43 +2090,18 @@ impl Render for EditorView {
                 let view = view_entity.clone();
                 let cache = self.layout_cache.clone();
                 let theme = self.theme.clone();
-                let total_lines = self.source_count.max(1);
-                let digits = total_lines.to_string().len().max(1);
-                let gutter_width =
-                    theme.typography.font_size_code * 0.62 * digits as f32 + theme.spacing.sm;
-                let line_height_px =
-                    theme.typography.font_size_code * theme.typography.line_height_code;
                 div()
                     .size_full()
                     .px(px(theme.spacing.editor_padding_x))
                     .py(px(theme.spacing.editor_padding_y))
                     .child(
                         list(list_state, move |index, _window, _cx| {
-                            let gutter = div()
-                                .flex_shrink_0()
-                                .w(px(gutter_width))
-                                .pr(px(theme.spacing.sm))
-                                .flex()
-                                .justify_end()
-                                .text_color(to_hsla(theme.text_tertiary))
-                                .font_family(theme.typography.mono_font)
-                                .text_size(px(theme.typography.font_size_code))
-                                .line_height(px(line_height_px))
-                                .child(format!("{}", index + 1));
-                            div()
-                                .flex()
-                                .flex_row()
-                                .w_full()
-                                .child(gutter)
-                                .child(
-                                    RowElement {
-                                        view: view.clone(),
-                                        kind: RowKind::SourceLine(index),
-                                        cache: cache.clone(),
-                                    }
-                                    .into_any(),
-                                )
-                                .into_any()
+                            RowElement {
+                                view: view.clone(),
+                                kind: RowKind::SourceLine(index),
+                                cache: cache.clone(),
+                            }
+                            .into_any()
                         })
                         .size_full(),
                     )
