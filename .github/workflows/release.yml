@@ -1,0 +1,325 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.1.0). Defaults to current tag ref, or v<Cargo.toml version> on a branch.'
+        required: false
+        type: string
+
+# Least privilege by default; only the publish job gets contents: write.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-version:
+    name: Verify tag matches Cargo.toml version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.verify.outputs.tag }}
+      version: ${{ steps.verify.outputs.version }}
+      commit: ${{ steps.verify.outputs.commit }}
+    steps:
+      # Always check out the triggering ref here; the verify step resolves the
+      # real release commit (an existing tag ref, or the current HEAD) and
+      # exports its SHA so build and publish agree on one commit.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Verify release tag against workspace version
+        id: verify
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ] && [ "${REF_TYPE}" = "tag" ]; then
+            tag="${REF_NAME}"
+          fi
+
+          # workflow_dispatch may name a tag that does not exist on the remote
+          # yet (release create --target will create it) or re-publish an
+          # existing historical tag. Only detach to a tag ref that exists;
+          # otherwise keep the checked-out HEAD.
+          if [ -n "${INPUT_TAG:-}" ]; then
+            if git rev-parse -q --verify "refs/tags/${INPUT_TAG}" >/dev/null; then
+              echo "Checking out existing tag ${INPUT_TAG}"
+              git checkout --detach "refs/tags/${INPUT_TAG}"
+            else
+              echo "Tag ${INPUT_TAG} does not exist yet; using current HEAD $(git rev-parse HEAD)"
+            fi
+          fi
+
+          version="$(awk '
+            /^\[workspace\.package\]/ { in_section = 1; next }
+            /^\[/ { in_section = 0 }
+            in_section && /^version[[:space:]]*=/ {
+              line = $0
+              sub(/^version[[:space:]]*=[[:space:]]*"/, "", line)
+              sub(/".*$/, "", line)
+              print line
+              exit
+            }
+          ' Cargo.toml)"
+
+          if [ -z "$version" ]; then
+            echo "::error::Unable to read [workspace.package].version from Cargo.toml"
+            exit 1
+          fi
+
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "::error::Cargo.toml version '$version' is not a valid semver"
+              exit 1
+              ;;
+          esac
+
+          if [ -z "$tag" ]; then
+            tag="v${version}"
+          fi
+
+          tag_version="${tag#v}"
+          if [ "$tag_version" = "$tag" ]; then
+            echo "::error::Release tag '$tag' must start with 'v' (expected v${version})"
+            exit 1
+          fi
+
+          if [ "$tag_version" != "$version" ]; then
+            echo "::error::Release tag '$tag' does not match Cargo.toml [workspace.package].version '$version'"
+            exit 1
+          fi
+
+          commit="$(git rev-parse HEAD)"
+          if [ -z "$commit" ]; then
+            echo "::error::Unable to resolve release commit SHA"
+            exit 1
+          fi
+
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+          echo "Verified release tag ${tag} == Cargo.toml version ${version} @ ${commit}"
+
+  build:
+    name: Build ${{ matrix.artifact }} (${{ matrix.os }})
+    needs: verify-version
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: typort-linux-x64
+            asset: typort-linux-x64.tar.gz
+          - os: macos-latest
+            artifact: typort-macos-arm64
+            asset: typort-macos-arm64.tar.gz
+          - os: windows-latest
+            artifact: typort-windows-x64
+            asset: typort-windows-x64.zip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-version.outputs.commit }}
+          fetch-depth: 0
+
+      - name: Install Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang libclang-dev \
+            libfontconfig-dev libfreetype-dev libssl-dev \
+            libgl-dev libegl-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcb-xkb-dev libvulkan-dev libvulkan1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary (typort-app)
+        run: cargo build --release -p typort-app
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
+          test -f target/release/typort
+          tar -czf typort-linux-x64.tar.gz -C target/release typort
+          tar -tzf typort-linux-x64.tar.gz | grep -qx 'typort'
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "arm64"
+          test -f target/release/typort
+          tar -czf typort-macos-arm64.tar.gz -C target/release typort
+          tar -tzf typort-macos-arm64.tar.gz | grep -qx 'typort'
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64') {
+            throw 'Windows runner is not x64'
+          }
+          if (-not (Test-Path 'target/release/typort.exe')) {
+            throw 'target/release/typort.exe not found'
+          }
+          Compress-Archive -Path 'target/release/typort.exe' -DestinationPath 'typort-windows-x64.zip' -Force
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path 'typort-windows-x64.zip'))
+          try {
+            $names = @($zip.Entries | ForEach-Object { $_.FullName })
+          } finally {
+            $zip.Dispose()
+          }
+          if ($names -notcontains 'typort.exe') {
+            throw "typort-windows-x64.zip missing root-level typort.exe (entries: $($names -join ', '))"
+          }
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify-version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.verify-version.outputs.tag }}
+      COMMIT: ${{ needs.verify-version.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: typort-*
+          path: dist
+          merge-multiple: true
+
+      - name: Assemble assets and SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -la
+
+          for f in typort-windows-x64.zip typort-macos-arm64.tar.gz typort-linux-x64.tar.gz; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing release asset $f"
+              exit 1
+            fi
+          done
+
+          # Contract: each archive carries the binary at its root.
+          python3 - <<'PY'
+          import tarfile, zipfile
+
+          with zipfile.ZipFile("typort-windows-x64.zip") as z:
+              names = z.namelist()
+              assert "typort.exe" in names, f"zip root missing typort.exe: {names}"
+
+          for name in ("typort-macos-arm64.tar.gz", "typort-linux-x64.tar.gz"):
+              with tarfile.open(name, "r:gz") as t:
+                  names = t.getnames()
+                  assert "typort" in names, f"{name} root missing typort: {names}"
+
+          print("Archive root contents match updater contract")
+          PY
+
+          sha256sum \
+            typort-windows-x64.zip \
+            typort-macos-arm64.tar.gz \
+            typort-linux-x64.tar.gz \
+            > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          # Contract: "<64 lowercase hex>  <filename>" per line.
+          python3 - <<'PY'
+          import re
+
+          expected = {
+              "typort-windows-x64.zip",
+              "typort-macos-arm64.tar.gz",
+              "typort-linux-x64.tar.gz",
+          }
+          lines = open("SHA256SUMS.txt", encoding="utf-8").read().splitlines()
+          assert len(lines) == 3, f"expected 3 checksum lines, got {lines}"
+          seen = set()
+          for line in lines:
+              m = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
+              assert m, f"malformed checksum line: {line!r}"
+              seen.add(m.group(2))
+          assert seen == expected, f"unexpected checksum entries: {seen}"
+          print("SHA256SUMS.txt format matches contract")
+          PY
+
+      - name: Create or update GitHub Release (idempotent)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${COMMIT:-}" ]; then
+            echo "::error::Missing release commit output from verify-version"
+            exit 1
+          fi
+          assets=(
+            dist/typort-windows-x64.zip
+            dist/typort-macos-arm64.tar.gz
+            dist/typort-linux-x64.tar.gz
+            dist/SHA256SUMS.txt
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets with --clobber"
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            echo "Creating GitHub Release $TAG @ $COMMIT"
+            gh release create "$TAG" "${assets[@]}" \
+              --title "typort $TAG" \
+              --generate-notes \
+              --target "$COMMIT"
+          fi
+
+      - name: Verify published release
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --json url,tagName,assets \
+            --jq '{url, tagName, assets: [.assets[].name]}'
