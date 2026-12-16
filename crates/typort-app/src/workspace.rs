@@ -29,6 +29,7 @@ use typort_theme::{Color, ThemeMode, ThemeTokens};
 
 use crate::file_ops::{self, AutoSaveTimer, StartupDocument};
 use crate::find_bar::{self, FindBarFocusHandles, FindBarState};
+use crate::menu_bar::{self, MenuBarEvent, MenuBarState};
 use crate::palette::{self, PaletteCommand, PaletteFile, PaletteItem, PaletteMode, PaletteState};
 use crate::sidebar::{self, FileViewMode, SidebarFocusHandles, SidebarState, SidebarTab};
 use crate::statusbar::{self, StatsSummary, StatusbarFocusHandles, StatusbarModel};
@@ -39,6 +40,9 @@ use crate::{
     InstallUpdate, OpenFind, OpenFolder, OpenReplace, QuickOpen, ToggleSidebar, ToggleTheme,
     ToggleZenMode, WorkspaceSearch,
 };
+
+#[path = "workspace_menu.rs"]
+mod menu_actions;
 
 /// Application name used in OS window titles and menus.
 pub const APP_NAME: &str = "Typort";
@@ -442,6 +446,7 @@ pub struct WorkspaceView {
     find_focus: FindBarFocusHandles,
     palette: PaletteState,
     palette_focus: FocusHandle,
+    menu_bar: MenuBarState,
     zen_restore_sidebar: Option<bool>,
     notice_generation: u64,
     statusbar_focus: StatusbarFocusHandles,
@@ -553,6 +558,7 @@ impl WorkspaceView {
             find_focus,
             palette: PaletteState::new(),
             palette_focus,
+            menu_bar: MenuBarState::new(),
             zen_restore_sidebar: None,
             notice_generation: 0,
             statusbar_focus,
@@ -965,23 +971,7 @@ impl WorkspaceView {
         let path = crate::crash_log::log_path();
         let display = path.display().to_string();
         cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
-        self.state
-            .set_notice(format!("崩溃日志路径已复制：{display}"));
-        self.notice_generation = self.notice_generation.wrapping_add(1);
-        let generation = self.notice_generation;
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(2_600))
-                .await;
-            let _ = this.update_in(cx, |this, _window, cx| {
-                if this.notice_generation == generation {
-                    this.state.clear_notice();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
+        self.show_transient_notice(format!("崩溃日志路径已复制：{display}"), window, cx);
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -2035,7 +2025,8 @@ impl WorkspaceView {
     /// Root bubble-phase fallback for `Esc` when the focused node is not inside
     /// an overlay container (editor/menu/Zen-only focus). Deeper handlers
     /// (editor context menu, sidebar search field) stop propagation first so
-    /// they keep priority within their own scope.
+    /// they keep priority within their own scope. An open titlebar dropdown
+    /// menu takes precedence over other overlays.
     fn on_workspace_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -2043,6 +2034,11 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if event.keystroke.key != "escape" {
+            return;
+        }
+        if self.menu_bar.is_open() {
+            cx.stop_propagation();
+            self.on_menu_bar_event(MenuBarEvent::Dismiss, cx);
             return;
         }
         let Some(target) = overlay_dismiss_target(
@@ -2245,10 +2241,14 @@ fn ui_font(theme: &ThemeTokens, weight: u16) -> gpui::Font {
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
         let zen = self.state.is_zen_mode();
         let chrome = chrome_visibility(zen, self.sidebar.is_visible());
+        let view_entity = cx.entity();
+        let menu_bar_slot = titlebar::layout_for(self.titlebar_platform).show_menu_bar;
+        let menu_bar = (chrome.titlebar && menu_bar_slot)
+            .then(|| menu_bar::render_menu_bar(&theme, &self.menu_bar, &[], &view_entity, window));
 
         let titlebar = chrome.titlebar.then(|| {
             titlebar::render_titlebar(
@@ -2257,9 +2257,19 @@ impl Render for WorkspaceView {
                     file_name: self.state.display_name(),
                     dirty: self.state.is_dirty(),
                     source_mode: self.state.chip_visible(),
+                    maximized: window.is_maximized(),
                 },
                 self.titlebar_platform,
+                menu_bar,
                 cx.listener(Self::on_mode_chip_clicked),
+                cx.listener(
+                    |this: &mut Self,
+                     _event: &MouseDownEvent,
+                     _window: &mut Window,
+                     cx: &mut Context<Self>| {
+                        this.on_menu_bar_event(MenuBarEvent::Dismiss, cx);
+                    },
+                ),
                 &self.mode_chip_focus,
             )
         });
@@ -2289,7 +2299,6 @@ impl Render for WorkspaceView {
         let popover = (chrome.statusbar && self.state.stats_open())
             .then(|| statusbar::render_stats_popover(&theme, &self.stats));
 
-        let view_entity = cx.entity();
         let sidebar = chrome.sidebar.then(|| {
             sidebar::render_sidebar(&theme, &self.sidebar, &view_entity, &self.sidebar_focus)
         });
@@ -2357,6 +2366,12 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_dismiss_overlay))
             .on_action(cx.listener(Self::on_check_for_updates))
             .on_action(cx.listener(Self::on_install_update))
+            .on_action(cx.listener(Self::on_show_outline))
+            .on_action(cx.listener(Self::on_open_recent_file))
+            .on_action(cx.listener(Self::on_open_markdown_guide))
+            .on_action(cx.listener(Self::on_open_shortcuts_guide))
+            .on_action(cx.listener(Self::on_open_log_dir))
+            .on_action(cx.listener(Self::on_show_about))
             .on_key_down(cx.listener(Self::on_workspace_key_down))
             .when_some(titlebar, |root, titlebar| root.child(titlebar))
             .child(
