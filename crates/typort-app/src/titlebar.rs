@@ -1,26 +1,31 @@
-//! Minimal custom titlebar shared by macOS and Windows.
+//! Minimal custom titlebar shared by macOS and Windows, plus the menu bar
+//! slot consumed on Windows and Linux.
 //!
 //! macOS keeps the native traffic lights inside a transparent full-size
 //! titlebar: a symmetric `76px` left/right inset reserves space for them and
 //! keeps the filename truly centered. Windows renders its own caption area:
-//! left-aligned filename + dirty dot, right-aligned standard
+//! menu bar slot + left-aligned filename + dirty dot, right-aligned standard
 //! minimize/maximize/close controls backed by [`WindowControlArea`] hit tests
 //! (`HTCAPTION`/`HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE`). The native hit areas
 //! are the single source of truth on Windows: caption buttons carry no GPUI
 //! `on_click` handler, so `WM_NCLBUTTONUP` cannot both run a click callback
-//! and the native `SW_MINIMIZE`/`SW_MAXIMIZE`/`WM_CLOSE` transition.
-//! Interactive titlebar elements (mode chip, caption buttons) call
+//! and the native `SW_MINIMIZE`/`SW_MAXIMIZE`/`SW_CLOSE` transition.
+//! Caption glyphs are pure GPUI vector geometry ([`CaptionGlyphGeometry`],
+//! 10×10 box, 1px strokes) — never font glyphs — and the maximize/restore
+//! glyph follows [`TitlebarModel::maximized`] (`window.is_maximized()`).
+//! Interactive titlebar elements (mode chip, menu bar, caption buttons) call
 //! [`InteractiveElement::occlude`] so the full-width drag layer painted
 //! underneath never enters the hit-test list at their coordinates — on macOS
 //! this keeps clicks from falling through to `start_window_move`, and on
 //! Windows it keeps `WM_NCHITTEST` from classifying them as `HTCAPTION`.
-//! Linux uses native server-side decorations, so only the document title
-//! group is drawn.
+//! Linux uses native server-side decorations for the window buttons, so it
+//! draws the menu bar slot + document title group without caption controls.
 
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Div, FocusHandle, FontFallbacks, FontWeight, Hsla, IntoElement, MouseButton,
-    Rgba, Stateful, Window, WindowControlArea, div, font, px,
+    App, Bounds, ClickEvent, Div, FocusHandle, FontFallbacks, FontWeight, Hsla, IntoElement,
+    MouseButton, MouseDownEvent, PathBuilder, Pixels, Rgba, Stateful, Window, WindowControlArea,
+    canvas, div, font, point, px,
 };
 use typort_theme::{Color, ThemeTokens};
 
@@ -44,14 +49,20 @@ pub const WINDOW_CONTROL_WIDTH: f32 = 46.0;
 /// Three caption buttons (minimize, maximize/restore, close).
 pub const WINDOW_CONTROLS_WIDTH: f32 = WINDOW_CONTROL_WIDTH * 3.0;
 
+/// Side of the square vector caption icon in logical pixels.
+pub const CAPTION_ICON_SIZE: f32 = 10.0;
+
+/// Stroke width of every vector caption icon line.
+pub const CAPTION_ICON_STROKE: f32 = 1.0;
+
 /// Host window chrome convention this build targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitlebarPlatform {
     /// Native traffic lights, centered filename.
     MacOs,
-    /// Owner-drawn caption buttons, left-aligned filename.
+    /// Menu bar slot, owner-drawn vector caption buttons, left-aligned title.
     Windows,
-    /// Native server-side decorations (Linux CI/dev).
+    /// Native window buttons, in-titlebar menu bar slot, left-aligned title.
     Linux,
 }
 
@@ -79,6 +90,8 @@ pub struct TitlebarLayout {
     pub right_inset: f32,
     /// Whether owner-drawn minimize/maximize/close buttons are shown.
     pub show_window_controls: bool,
+    /// Whether the Chinese menu bar slot is rendered at the left.
+    pub show_menu_bar: bool,
     /// Whether the title group is centered instead of left-aligned.
     pub centered_title: bool,
 }
@@ -91,6 +104,7 @@ pub const fn layout_for(platform: TitlebarPlatform) -> TitlebarLayout {
             left_inset: MACOS_TRAFFIC_LIGHT_INSET,
             right_inset: MACOS_TRAFFIC_LIGHT_INSET,
             show_window_controls: false,
+            show_menu_bar: false,
             centered_title: true,
         },
         TitlebarPlatform::Windows => TitlebarLayout {
@@ -98,6 +112,7 @@ pub const fn layout_for(platform: TitlebarPlatform) -> TitlebarLayout {
             left_inset: 0.0,
             right_inset: 0.0,
             show_window_controls: true,
+            show_menu_bar: true,
             centered_title: false,
         },
         TitlebarPlatform::Linux => TitlebarLayout {
@@ -105,6 +120,7 @@ pub const fn layout_for(platform: TitlebarPlatform) -> TitlebarLayout {
             left_inset: 0.0,
             right_inset: 0.0,
             show_window_controls: false,
+            show_menu_bar: true,
             centered_title: false,
         },
     }
@@ -128,6 +144,91 @@ pub struct TitlebarModel<'a> {
     pub dirty: bool,
     /// Whether the canvas is in Source mode (shows the mode chip).
     pub source_mode: bool,
+    /// Whether the window is currently maximized (`window.is_maximized()`).
+    pub maximized: bool,
+}
+
+/// Owner-drawn caption button identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptionButton {
+    /// Minimize.
+    Minimize,
+    /// Maximize when restored, restore when maximized.
+    Maximize,
+    /// Close.
+    Close,
+}
+
+/// Vector glyph painted inside a caption button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptionGlyph {
+    /// Horizontal 10px line.
+    Minimize,
+    /// Single 10×10 square frame.
+    Maximize,
+    /// Two offset 8×8 square frames (front bottom-left, back top-right).
+    Restore,
+    /// Two 45° diagonals forming an ×.
+    Close,
+}
+
+/// One polyline of the vector glyph, in glyph-local logical pixels.
+pub type GlyphPoint = (f32, f32);
+/// A glyph polyline.
+pub type GlyphRun = &'static [GlyphPoint];
+
+/// Pure geometry of one caption glyph: 10×10 box, 1px strokes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaptionGlyphGeometry {
+    /// Square icon box side in pixels.
+    pub size: f32,
+    /// Stroke width in pixels.
+    pub stroke: f32,
+    /// Polylines painted with the current icon color.
+    pub runs: &'static [GlyphRun],
+}
+
+const MINIMIZE_RUNS: &[GlyphRun] = &[&[(0.0, 5.5), (10.0, 5.5)]];
+
+const MAXIMIZE_RUNS: &[GlyphRun] = &[&[(0.5, 0.5), (9.5, 0.5), (9.5, 9.5), (0.5, 9.5), (0.5, 0.5)]];
+
+const RESTORE_BACK_RUN: GlyphRun = &[(2.5, 2.5), (2.5, 0.5), (9.5, 0.5), (9.5, 7.5), (7.5, 7.5)];
+const RESTORE_FRONT_RUN: GlyphRun = &[(0.5, 2.5), (7.5, 2.5), (7.5, 9.5), (0.5, 9.5), (0.5, 2.5)];
+const RESTORE_RUNS: &[GlyphRun] = &[RESTORE_BACK_RUN, RESTORE_FRONT_RUN];
+
+const CLOSE_RUN_ASC: GlyphRun = &[(0.75, 0.75), (9.25, 9.25)];
+const CLOSE_RUN_DESC: GlyphRun = &[(9.25, 0.75), (0.75, 9.25)];
+const CLOSE_RUNS: &[GlyphRun] = &[CLOSE_RUN_ASC, CLOSE_RUN_DESC];
+
+/// Picks the glyph for `button`, switching maximize to restore when the
+/// window is maximized. Minimize and close are unaffected.
+pub const fn caption_glyph(button: CaptionButton, maximized: bool) -> CaptionGlyph {
+    match button {
+        CaptionButton::Minimize => CaptionGlyph::Minimize,
+        CaptionButton::Maximize => {
+            if maximized {
+                CaptionGlyph::Restore
+            } else {
+                CaptionGlyph::Maximize
+            }
+        }
+        CaptionButton::Close => CaptionGlyph::Close,
+    }
+}
+
+/// Pure glyph geometry for rendering and tests.
+pub const fn glyph_geometry(glyph: CaptionGlyph) -> CaptionGlyphGeometry {
+    let runs = match glyph {
+        CaptionGlyph::Minimize => MINIMIZE_RUNS,
+        CaptionGlyph::Maximize => MAXIMIZE_RUNS,
+        CaptionGlyph::Restore => RESTORE_RUNS,
+        CaptionGlyph::Close => CLOSE_RUNS,
+    };
+    CaptionGlyphGeometry {
+        size: CAPTION_ICON_SIZE,
+        stroke: CAPTION_ICON_STROKE,
+        runs,
+    }
 }
 
 fn hsla(color: Color) -> Hsla {
@@ -145,21 +246,72 @@ fn ui_font(theme: &ThemeTokens, weight: u16) -> gpui::Font {
     font
 }
 
-/// Renders the minimal titlebar: file name + dirty dot + optional
-/// `Source Code ×` chip, plus platform window controls where applicable.
-pub fn render_titlebar<F>(
+fn paint_caption_glyph(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    geometry: CaptionGlyphGeometry,
+    color: Hsla,
+) {
+    let icon = px(geometry.size);
+    let origin_x = bounds.origin.x + (bounds.size.width - icon) * 0.5;
+    let origin_y = bounds.origin.y + (bounds.size.height - icon) * 0.5;
+    let mut builder = PathBuilder::stroke(px(geometry.stroke));
+    for run in geometry.runs {
+        if let Some((&(x, y), rest)) = run.split_first() {
+            builder.move_to(point(origin_x + px(x), origin_y + px(y)));
+            for &(x, y) in rest {
+                builder.line_to(point(origin_x + px(x), origin_y + px(y)));
+            }
+        }
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Full-button canvas that paints the vector glyph centered inside `bounds`
+/// and picks its color from whether the pointer is over this button.
+fn caption_icon(glyph: CaptionGlyph, idle: Hsla, hover: Hsla) -> impl IntoElement {
+    let geometry = glyph_geometry(glyph);
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let color = if bounds.contains(&window.mouse_position()) {
+                hover
+            } else {
+                idle
+            };
+            paint_caption_glyph(window, bounds, geometry, color);
+        },
+    )
+    .size_full()
+}
+
+/// Renders the minimal titlebar: optional menu bar slot + file name + dirty
+/// dot + optional `Source Code ×` chip, plus vector window controls where
+/// applicable.
+pub fn render_titlebar<F, M, D>(
     theme: &ThemeTokens,
     model: TitlebarModel<'_>,
     platform: TitlebarPlatform,
+    menu_bar: Option<M>,
     on_exit_source_mode: F,
+    on_drag_start: D,
     chip_focus: &FocusHandle,
-) -> impl IntoElement + use<F>
+) -> impl IntoElement + use<F, M, D>
 where
     F: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    M: IntoElement,
+    D: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 {
     let layout = layout_for(platform);
     let spacing = &theme.spacing;
     let typo = &theme.typography;
+    let menu_bar = layout
+        .show_menu_bar
+        .then_some(menu_bar)
+        .flatten()
+        .map(|bar| bar.into_any_element());
 
     let drag_bg = hsla(theme.titlebar_bg);
     let title_color = hsla(theme.text_primary);
@@ -233,6 +385,7 @@ where
         .when(model.dirty, |row| row.child(dirty_dot))
         .when_some(mode_chip, |row, chip| row.child(chip));
 
+    let is_windows = platform == TitlebarPlatform::Windows;
     let drag_layer = div()
         .absolute()
         .top_0()
@@ -240,12 +393,13 @@ where
         .w_full()
         .h_full()
         .bg(drag_bg)
-        .when(platform == TitlebarPlatform::MacOs, |layer| {
-            layer.on_mouse_down(MouseButton::Left, |_event, window, _cx| {
+        .when(!is_windows, |layer| {
+            layer.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                on_drag_start(event, window, cx);
                 window.start_window_move();
             })
         })
-        .when(platform == TitlebarPlatform::Windows, |layer| {
+        .when(is_windows, |layer| {
             layer.window_control_area(WindowControlArea::Drag)
         });
 
@@ -258,19 +412,22 @@ where
         .child(window_control(
             theme,
             "window-control-minimize",
-            "─",
+            CaptionButton::Minimize,
+            model.maximized,
             WindowControlArea::Min,
         ))
         .child(window_control(
             theme,
             "window-control-maximize",
-            "□",
+            CaptionButton::Maximize,
+            model.maximized,
             WindowControlArea::Max,
         ))
         .child(window_control(
             theme,
             "window-control-close",
-            "✕",
+            CaptionButton::Close,
+            model.maximized,
             WindowControlArea::Close,
         ));
 
@@ -279,12 +436,13 @@ where
         .size_full()
         .flex()
         .items_center()
-        // Painted first: sits behind the title group and controls so their
-        // hitboxes win, while non-interactive title text lets drags fall here.
+        // Painted first: sits behind the menu bar, title group and controls
+        // so their hitboxes win, while blank titlebar lets drags fall here.
         .child(drag_layer)
         .when(layout.centered_title, |row| {
             row.child(div().w(px(layout.left_inset)).flex_shrink_0())
         })
+        .when_some(menu_bar, |row, menu_bar| row.child(menu_bar))
         .child(
             div()
                 .flex_1()
@@ -315,19 +473,29 @@ where
 /// Standard Windows caption button. The native [`WindowControlArea`] drives
 /// minimize / maximize-restore / close through `WM_NCHITTEST` +
 /// `WM_NCLBUTTONUP`; there is deliberately no GPUI click handler here so the
-/// native transition runs exactly once. `.occlude()` keeps the drag layer
-/// beneath this button out of the hit-test list.
+/// native transition runs exactly once. The glyph is a 10×10 vector drawn by
+/// [`caption_icon`]; `.occlude()` keeps the drag layer beneath this button
+/// out of the hit-test list.
 fn window_control(
     theme: &ThemeTokens,
     id: &'static str,
-    glyph: &'static str,
+    button: CaptionButton,
+    maximized: bool,
     area: WindowControlArea,
 ) -> Stateful<Div> {
-    let hover_bg = hsla(theme.bg_hover);
-    let idle_text = hsla(theme.text_secondary);
-    let hover_text = hsla(theme.text_primary);
-    let font = ui_font(theme, theme.typography.font_weight_medium);
-    let font_size = px(theme.typography.font_size_ui);
+    let is_close = button == CaptionButton::Close;
+    let hover_bg = hsla(if is_close {
+        theme.danger
+    } else {
+        theme.bg_hover
+    });
+    let idle_icon = hsla(theme.text_secondary);
+    let hover_icon = hsla(if is_close {
+        theme.text_on_accent
+    } else {
+        theme.text_primary
+    });
+    let glyph = caption_glyph(button, maximized);
 
     div()
         .id(id)
@@ -338,12 +506,9 @@ fn window_control(
         .w(px(WINDOW_CONTROL_WIDTH))
         .h_full()
         .window_control_area(area)
-        .text_size(font_size)
-        .font(font)
-        .text_color(idle_text)
         .cursor_pointer()
-        .hover(move |style| style.bg(hover_bg).text_color(hover_text))
-        .child(glyph)
+        .hover(move |style| style.bg(hover_bg))
+        .child(caption_icon(glyph, idle_icon, hover_icon))
 }
 
 #[cfg(test)]
@@ -356,24 +521,27 @@ mod tests {
         assert_eq!(layout.left_inset, MACOS_TRAFFIC_LIGHT_INSET);
         assert_eq!(layout.right_inset, MACOS_TRAFFIC_LIGHT_INSET);
         assert!(!layout.show_window_controls);
+        assert!(!layout.show_menu_bar);
         assert!(layout.centered_title);
     }
 
     #[test]
-    fn windows_layout_draws_own_controls_and_left_title() {
+    fn windows_layout_draws_own_controls_menu_bar_and_left_title() {
         let layout = layout_for(TitlebarPlatform::Windows);
         assert_eq!(layout.left_inset, 0.0);
         assert_eq!(layout.right_inset, 0.0);
         assert!(layout.show_window_controls);
+        assert!(layout.show_menu_bar);
         assert!(!layout.centered_title);
         assert_eq!(WINDOW_CONTROLS_WIDTH, 138.0);
     }
 
     #[test]
-    fn linux_layout_keeps_native_decorations() {
+    fn linux_layout_keeps_native_decorations_but_shows_menu_bar() {
         let layout = layout_for(TitlebarPlatform::Linux);
         assert_eq!(layout.left_inset, 0.0);
         assert!(!layout.show_window_controls);
+        assert!(layout.show_menu_bar);
         assert!(!layout.centered_title);
     }
 
@@ -395,10 +563,144 @@ mod tests {
             file_name: "todo.md",
             dirty: true,
             source_mode: true,
+            maximized: false,
         };
         assert_eq!(model, model.clone());
         assert_eq!(model.file_name, "todo.md");
         assert!(model.dirty);
+        assert!(!model.maximized);
         assert_eq!(mode_chip_label(model.source_mode), Some(MODE_CHIP_LABEL));
+    }
+
+    fn all_glyph_geometries() -> Vec<CaptionGlyphGeometry> {
+        [
+            CaptionGlyph::Minimize,
+            CaptionGlyph::Maximize,
+            CaptionGlyph::Restore,
+            CaptionGlyph::Close,
+        ]
+        .into_iter()
+        .map(glyph_geometry)
+        .collect()
+    }
+
+    #[test]
+    fn caption_glyphs_are_ten_by_ten_with_one_pixel_strokes() {
+        for geometry in all_glyph_geometries() {
+            assert_eq!(geometry.size, 10.0);
+            assert_eq!(geometry.stroke, 1.0);
+            assert!(!geometry.runs.is_empty());
+            for run in geometry.runs {
+                assert!(run.len() >= 2, "each run needs at least one segment");
+                for &(x, y) in *run {
+                    assert!((0.0..=10.0).contains(&x), "x out of box: {x}");
+                    assert!((0.0..=10.0).contains(&y), "y out of box: {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn maximize_switches_between_single_frame_and_restore_double_frame() {
+        assert_eq!(
+            caption_glyph(CaptionButton::Maximize, false),
+            CaptionGlyph::Maximize
+        );
+        assert_eq!(
+            caption_glyph(CaptionButton::Maximize, true),
+            CaptionGlyph::Restore
+        );
+        assert_eq!(
+            caption_glyph(CaptionButton::Minimize, false),
+            CaptionGlyph::Minimize
+        );
+        assert_eq!(
+            caption_glyph(CaptionButton::Minimize, true),
+            CaptionGlyph::Minimize
+        );
+        assert_eq!(
+            caption_glyph(CaptionButton::Close, false),
+            CaptionGlyph::Close
+        );
+        assert_eq!(
+            caption_glyph(CaptionButton::Close, true),
+            CaptionGlyph::Close
+        );
+
+        let maximize = glyph_geometry(CaptionGlyph::Maximize);
+        assert_eq!(maximize.runs.len(), 1);
+        let frame = maximize.runs[0];
+        assert_eq!(frame.first(), frame.last(), "maximize frame must be closed");
+        assert_eq!(frame.len(), 5);
+
+        let restore = glyph_geometry(CaptionGlyph::Restore);
+        assert_eq!(restore.runs.len(), 2, "restore draws front + back frames");
+        let back = restore.runs[0];
+        let front = restore.runs[1];
+        assert_eq!(front.first(), front.last(), "front frame must be closed");
+        assert_eq!(front.len(), 5);
+        assert_eq!(back.len(), 5, "back frame is an open polyline");
+        assert_ne!(back.first(), back.last());
+        assert_ne!(restore, maximize);
+    }
+
+    #[test]
+    fn restore_front_and_back_frames_are_offset_and_within_box() {
+        let restore = glyph_geometry(CaptionGlyph::Restore);
+        let back = restore.runs[0];
+        let front = restore.runs[1];
+        let front_min_x = front.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+        let front_max_x = front.iter().map(|p| p.0).fold(f32::MIN, f32::max);
+        let front_min_y = front.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+        let front_max_y = front.iter().map(|p| p.1).fold(f32::MIN, f32::max);
+        assert_eq!((front_min_x, front_max_x), (0.5, 7.5));
+        assert_eq!((front_min_y, front_max_y), (2.5, 9.5));
+
+        let back_min_x = back.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+        let back_max_x = back.iter().map(|p| p.0).fold(f32::MIN, f32::max);
+        let back_min_y = back.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+        let back_max_y = back.iter().map(|p| p.1).fold(f32::MIN, f32::max);
+        assert_eq!((back_min_x, back_max_x), (2.5, 9.5));
+        assert_eq!((back_min_y, back_max_y), (0.5, 7.5));
+        assert!(back_max_x > front_max_x && back_min_y < front_min_y);
+    }
+
+    #[test]
+    fn minimize_is_single_horizontal_stroke_and_close_is_two_45_degree_diagonals() {
+        let minimize = glyph_geometry(CaptionGlyph::Minimize);
+        assert_eq!(minimize.runs.len(), 1);
+        let line = minimize.runs[0];
+        assert_eq!(line.len(), 2);
+        assert_eq!(line[0].1, line[1].1, "minimize line must be horizontal");
+        assert_eq!((line[1].0 - line[0].0).abs(), CAPTION_ICON_SIZE);
+
+        let close = glyph_geometry(CaptionGlyph::Close);
+        assert_eq!(close.runs.len(), 2);
+        for run in close.runs {
+            assert_eq!(run.len(), 2);
+            let dx = (run[1].0 - run[0].0).abs();
+            let dy = (run[1].1 - run[0].1).abs();
+            assert!((dx - dy).abs() < f32::EPSILON, "close stroke must be 45°");
+            assert!(dx > 0.0);
+        }
+        let first = close.runs[0];
+        let second = close.runs[1];
+        assert!(first[0].0 < first[1].0 && first[0].1 < first[1].1);
+        assert!(second[0].0 > second[1].0 && second[0].1 < second[1].1);
+    }
+
+    #[test]
+    fn old_unicode_window_glyph_literals_are_gone() {
+        let source = include_str!("titlebar.rs");
+        for forbidden in [
+            '\u{25a1}', // WHITE SQUARE (old maximize glyph)
+            '\u{2500}', // BOX DRAWINGS LIGHT HORIZONTAL (old minimize glyph)
+            '\u{2715}', // MULTIPLICATION X (old close glyph)
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "titlebar must not contain literal font glyph {forbidden:?}"
+            );
+        }
     }
 }

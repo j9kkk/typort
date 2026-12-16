@@ -10,6 +10,9 @@
 mod crash_log;
 mod file_ops;
 mod find_bar;
+mod menu_bar;
+mod menu_native;
+mod menu_spec;
 mod palette;
 mod sidebar;
 mod statusbar;
@@ -19,8 +22,8 @@ mod updater;
 mod workspace;
 
 use gpui::{
-    App, Bounds, KeyBinding, Menu, MenuItem, Pixels, WindowBounds, WindowOptions, actions, point,
-    prelude::*, px, size,
+    App, Bounds, KeyBinding, Pixels, WindowBounds, WindowOptions, actions, point, prelude::*, px,
+    size,
 };
 use workspace::{OVERLAY_CONTEXT, WORKSPACE_CONTEXT, WorkspaceView};
 
@@ -43,7 +46,12 @@ actions!(
         ToggleZenMode,
         DismissOverlay,
         CheckForUpdates,
-        InstallUpdate
+        InstallUpdate,
+        OpenMarkdownGuide,
+        OpenShortcutsGuide,
+        OpenLogDir,
+        ShowAbout,
+        ShowOutline
     ]
 );
 
@@ -56,7 +64,7 @@ fn main() {
     gpui_platform::application().run(move |cx: &mut App| {
         cx.activate(true);
         cx.bind_keys(app_key_bindings());
-        cx.set_menus(app_menus());
+        cx.set_menus(menu_spec::to_gpui_menus());
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
 
         let bounds = Bounds::centered(None, size(px(980.0), px(720.0)), cx);
@@ -234,75 +242,10 @@ fn app_key_bindings_for(macos: bool) -> Vec<KeyBinding> {
     bindings
 }
 
-/// System menus. Low-frequency commands live here instead of a toolbar.
-fn app_menus() -> Vec<Menu> {
-    let mut menus = Vec::new();
-
-    if cfg!(target_os = "macos") {
-        menus.push(Menu::new("Typort").items([MenuItem::action("Quit Typort", Quit)]));
-    }
-
-    let mut file_items = vec![
-        MenuItem::action("New", FileNew),
-        MenuItem::action("Open…", FileOpen),
-        MenuItem::action("Open Folder…", OpenFolder),
-        MenuItem::separator(),
-        MenuItem::action("Save", FileSave),
-        MenuItem::action("Save As…", FileSaveAs),
-        MenuItem::separator(),
-        MenuItem::action("Check for Updates…", CheckForUpdates),
-        MenuItem::action("Install Update", InstallUpdate),
-    ];
-    if !cfg!(target_os = "macos") {
-        file_items.push(MenuItem::separator());
-        file_items.push(MenuItem::action("Quit", Quit));
-    }
-    menus.push(Menu::new("File").items(file_items));
-
-    menus.push(Menu::new("Edit").items([
-        MenuItem::action("Undo", typort_editor::Undo),
-        MenuItem::action("Redo", typort_editor::Redo),
-        MenuItem::separator(),
-        MenuItem::action("Select All", typort_editor::SelectAll),
-        MenuItem::separator(),
-        MenuItem::action("Find…", OpenFind),
-        MenuItem::action("Replace…", OpenReplace),
-    ]));
-
-    menus.push(Menu::new("Format").items([
-        MenuItem::action("Bold", typort_editor::ToggleBold),
-        MenuItem::action("Italic", typort_editor::ToggleItalic),
-        MenuItem::action("Link", typort_editor::InsertLink),
-        MenuItem::separator(),
-        MenuItem::action("Paragraph", typort_editor::SetParagraph),
-        MenuItem::action("Heading 1", typort_editor::SetHeading { level: 1 }),
-        MenuItem::action("Heading 2", typort_editor::SetHeading { level: 2 }),
-        MenuItem::action("Heading 3", typort_editor::SetHeading { level: 3 }),
-        MenuItem::action("Heading 4", typort_editor::SetHeading { level: 4 }),
-        MenuItem::action("Heading 5", typort_editor::SetHeading { level: 5 }),
-        MenuItem::action("Heading 6", typort_editor::SetHeading { level: 6 }),
-    ]));
-
-    menus.push(Menu::new("View").items([
-        MenuItem::action("Toggle Sidebar", ToggleSidebar),
-        MenuItem::action("Workspace Search", WorkspaceSearch),
-        MenuItem::separator(),
-        MenuItem::action("Source Mode", typort_editor::ToggleSourceMode),
-        MenuItem::separator(),
-        MenuItem::action("Quick Open…", QuickOpen),
-        MenuItem::action("Command Palette…", CommandPalette),
-        MenuItem::separator(),
-        MenuItem::action("Zen Mode", ToggleZenMode),
-        MenuItem::separator(),
-        MenuItem::action("Toggle Light/Dark Theme", ToggleTheme),
-    ]));
-
-    menus
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Menu, MenuItem};
 
     fn menu_named<'a>(menus: &'a [Menu], name: &str) -> Option<&'a Menu> {
         menus.iter().find(|menu| menu.name.as_ref() == name)
@@ -361,11 +304,17 @@ mod tests {
     fn macos_quit_menu_shortcut_is_cmd_q() {
         assert_eq!(quit_shortcut(true), Some("cmd-q"));
         assert_eq!(quit_shortcut(false), None);
-        let menus = app_menus();
-        if cfg!(target_os = "macos") {
-            let app_menu = menu_named(&menus, "Typort").expect("Typort app menu");
-            assert_eq!(app_menu.items.len(), 1);
-        }
+        let menus = menu_spec::to_gpui_menus();
+        let file = menu_named(&menus, "文件").expect("文件 menu");
+        let labels: Vec<&str> = file
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, .. } => Some(name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&"退出"), "{labels:?}");
     }
 
     #[test]
@@ -385,24 +334,12 @@ mod tests {
     }
 
     #[test]
-    fn menus_cover_file_edit_format_and_view_without_a_toolbar() {
-        let menus = app_menus();
+    fn menus_cover_six_chinese_menus_from_shared_spec() {
+        let menus = menu_spec::to_gpui_menus();
         let names: Vec<&str> = menus.iter().map(|menu| menu.name.as_ref()).collect();
-        let expected_prefix = if cfg!(target_os = "macos") {
-            vec!["Typort", "File", "Edit", "Format", "View"]
-        } else {
-            vec!["File", "Edit", "Format", "View"]
-        };
-        assert_eq!(names, expected_prefix);
+        assert_eq!(names, ["文件", "编辑", "段落", "格式", "视图", "帮助"]);
 
-        let file = menu_named(&menus, "File").expect("File menu");
-        // New, Open, Open Folder, separator, Save, Save As, separator,
-        // Check for Updates…, Install Update (+ separator + Quit off macOS).
-        if cfg!(target_os = "macos") {
-            assert_eq!(file.items.len(), 9);
-        } else {
-            assert_eq!(file.items.len(), 11);
-        }
+        let file = menu_named(&menus, "文件").expect("文件 menu");
         let file_actions: Vec<&str> = file
             .items
             .iter()
@@ -411,24 +348,74 @@ mod tests {
                 _ => None,
             })
             .collect();
+        assert!(file_actions.contains(&"新建"), "{file_actions:?}");
+        assert!(file_actions.contains(&"打开…"), "{file_actions:?}");
+        assert!(file_actions.contains(&"保存"), "{file_actions:?}");
         assert!(
-            file_actions.contains(&"Check for Updates…"),
-            "{file_actions:?}"
+            file.items.iter().any(|item| matches!(
+                item,
+                MenuItem::Submenu(menu) if menu.name.as_ref() == menu_spec::RECENT_FILES_LABEL
+            )),
+            "最近文件 dynamic slot missing"
         );
-        assert!(file_actions.contains(&"Install Update"), "{file_actions:?}");
 
-        let format = menu_named(&menus, "Format").expect("Format menu");
-        // Bold, Italic, Link, separator, Paragraph, Heading 1..=6.
-        assert_eq!(format.items.len(), 11);
+        let edit = menu_named(&menus, "编辑").expect("编辑 menu");
+        let edit_actions: Vec<&str> = edit
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, .. } => Some(name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            edit_actions,
+            [
+                "撤销",
+                "重做",
+                "剪切",
+                "复制",
+                "粘贴",
+                "全选",
+                "查找…",
+                "替换…",
+                "命令面板"
+            ]
+        );
 
-        let edit = menu_named(&menus, "Edit").expect("Edit menu");
-        // Undo, Redo, separator, Select All, separator, Find…, Replace….
-        assert_eq!(edit.items.len(), 7);
+        let paragraph = menu_named(&menus, "段落").expect("段落 menu");
+        assert_eq!(paragraph.items.len(), 15);
+        let format = menu_named(&menus, "格式").expect("格式 menu");
+        assert_eq!(format.items.len(), 8);
 
-        let view = menu_named(&menus, "View").expect("View menu");
-        // Toggle Sidebar, Workspace Search, separator, Source Mode, separator,
-        // Quick Open…, Command Palette…, separator, Zen Mode, separator,
-        // Toggle Light/Dark Theme.
-        assert_eq!(view.items.len(), 11);
+        let view = menu_named(&menus, "视图").expect("视图 menu");
+        let view_actions: Vec<&str> = view
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, .. } => Some(name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        for expected in ["切换侧边栏", "大纲", "工作区搜索", "源码模式", "禅模式"]
+        {
+            assert!(
+                view_actions.contains(&expected),
+                "{expected} missing: {view_actions:?}"
+            );
+        }
+
+        let help = menu_named(&menus, "帮助").expect("帮助 menu");
+        let help_actions: Vec<&str> = help
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, .. } => Some(name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert!(help_actions.contains(&"检查更新…"), "{help_actions:?}");
+        assert!(help_actions.contains(&"打开日志目录"), "{help_actions:?}");
+        assert!(help_actions.contains(&"关于 Typort"), "{help_actions:?}");
     }
 }
