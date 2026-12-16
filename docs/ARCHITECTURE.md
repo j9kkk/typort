@@ -25,42 +25,68 @@
 ```text
 typort/
 ├── Cargo.toml                      # Workspace 根配置，统一锁定依赖版本
+├── Cargo.lock                      # 锁定依赖版本快照
+├── README.md                       # 项目简介、安装升级、快捷键与排障文档
 ├── docs/
 │   ├── ARCHITECTURE.md             # 本架构与接口契约
+│   ├── BUILD_ENV.md                # 受限构建主机的容器化编译与验证分层
 │   └── ROADMAP.md                  # M1-M4 分期路线图与验收标准
 ├── crates/
 │   ├── typort-core/                # 纯 Rust 核心引擎（零 gpui 依赖，100% 无头单测）
-│   │   └── src/
-│   │       ├── lib.rs              # 公共导出
-│   │       ├── buffer.rs           # TextBuffer(Rope) + Selection + EditOp + UTF-8/UTF-16 转换
-│   │       ├── history.rs          # 事务级 Undo/Redo 栈（连续键入自动合并）
-│   │       ├── parser.rs           # 增量 Markdown 解析（块级 + 行内 AST）
-│   │       ├── projection.rs       # BlockProjection + Active-Token 折叠 + OffsetMap 双向映射
-│   │       ├── outline.rs          # H1-H6 大纲提取 + 中英混排字数/阅读时长统计
-│   │       └── io.rs               # 文件读写（UTF-8、CRLF/LF 保留、原子写入）
+│   │   ├── src/
+│   │   │   ├── lib.rs              # 公共导出
+│   │   │   ├── buffer.rs           # TextBuffer(Rope) + Selection + EditOp + UTF-8/UTF-16 转换
+│   │   │   ├── history.rs          # 事务级 Undo/Redo 栈（连续键入自动合并）
+│   │   │   ├── parser.rs           # 增量 Markdown 解析（块级 + 行内 AST）
+│   │   │   ├── projection.rs       # BlockProjection + Active-Token 折叠 + OffsetMap 双向映射
+│   │   │   ├── outline.rs          # H1-H6 大纲提取 + 中英混排字数/阅读时长统计
+│   │   │   ├── io.rs               # 文件读写（UTF-8、CRLF/LF 保留、原子写入）
+│   │   │   ├── search.rs           # 文档内查找替换（大小写/整词/正则、单事务全部替换）
+│   │   │   ├── smart_edit.rs       # 列表/引用续行与退块、Tab 升降级、成对符号补全
+│   │   │   └── workspace_fs.rs     # Markdown 工作区文件树扫描与跨文件搜索
+│   │   └── tests/
+│   │       ├── core_engine.rs      # M1 文档核心引擎无头测试
+│   │       └── m2_core.rs          # M2 搜索、工作区与智能编辑无头测试
 │   ├── typort-theme/               # 全局语义色板与排版 Token（仅轻量基础类型，可被 UI 消费）
-│   │   └── src/
-│   │       ├── lib.rs              # ThemeMode, ThemeTokens, TypographyTokens, SpacingTokens
-│   │       ├── github_light.rs     # 对标 Typora Github 亮色主题
-│   │       └── night_dark.rs       # 对标 Typora Night 暗色主题
+│   │   ├── src/
+│   │   │   ├── lib.rs              # ThemeMode, ThemeTokens, TypographyTokens, SpacingTokens
+│   │   │   ├── github_light.rs     # 对标 Typora Github 亮色主题
+│   │   │   └── night_dark.rs       # 对标 Typora Night 暗色主题
+│   │   └── tests/
+│   │       └── theme_tokens.rs     # 主题 Token 与对比度/焦点环不变量测试
 │   ├── typort-editor/              # GPUI 编辑画布（依赖 typort-core + typort-theme + gpui）
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── view.rs             # EditorView（ViewMode::Live | ViewMode::Source）+ 虚拟列表
-│   │       ├── block_render.rs     # 块级 Live Preview 渲染器（Heading/Para/Quote/List/Code/Hr）
-│   │       ├── source_render.rs    # 源码模式渲染器（行号 + Markdown 语法着色）
-│   │       ├── highlight.rs        # 代码块高亮（syntect OnceLock 单例缓存）
-│   │       ├── input.rs            # GPUI EntityInputHandler（中文 IME、选区、鼠标命中、快捷键）
-│   │       └── actions.rs          # GPUI Actions 定义（ToggleSourceMode/Format/Undo/Redo 等）
+│   │   ├── src/
+│   │   │   ├── lib.rs
+│   │   │   ├── view.rs             # EditorView（ViewMode::Live | ViewMode::Source）+ 虚拟列表 + 写作模式/搜索高亮
+│   │   │   ├── block_render.rs     # 块级 Live Preview 渲染器（Heading/Para/Quote/List/Code/Hr）+ 专注模式淡化
+│   │   │   ├── source_render.rs    # 源码模式渲染器（行号 + Markdown 语法着色）
+│   │   │   ├── highlight.rs        # 代码块高亮（syntect OnceLock 单例缓存）
+│   │   │   ├── input.rs            # GPUI EntityInputHandler（中文 IME、选区、鼠标命中、UTF-8/UTF-16 转换）
+│   │   │   ├── actions.rs          # GPUI Actions 定义与平台键位（ToggleSourceMode/Format/Undo/Redo/Focus/Typewriter 等）
+│   │   │   └── context_menu.rs     # 画布右键上下文菜单（格式、剪贴板、源码/专注/打字机模式）
+│   │   └── tests/
+│   │       └── editor_logic.rs     # 编辑器纯逻辑测试
 │   └── typort-app/                 # 桌面入口二进制（依赖 typort-editor + typort-theme + typort-core）
 │       └── src/
-│           ├── main.rs             # gpui_platform::application() 启动、菜单与全局键位绑定
-│           ├── workspace.rs        # WorkspaceView（标题栏 + 编辑区 + 底栏 + 文档状态）
-│           ├── titlebar.rs         # 极简标题栏（Windows/macOS 原生窗口控制适配、脏标记、模式芯片）
-│           ├── statusbar.rs        # 极简底栏（源码切换、字数/选区统计浮层）
-│           └── file_ops.rs         # rfd 文件弹窗、新建/打开/保存/另存为、防抖自动保存
+│           ├── main.rs             # gpui_platform::application() 启动、系统菜单与全局键位绑定
+│           ├── workspace.rs        # WorkspaceView（标题栏 + 侧边栏 + 编辑区 + 底栏 + 浮层与文档状态）
+│           ├── titlebar.rs         # 极简标题栏（Windows/macOS 原生窗口控制适配、脏标记、源码模式芯片）
+│           ├── statusbar.rs        # 极简底栏（源码切换、字数/选区统计浮层、写作模式徽标、更新徽标）
+│           ├── file_ops.rs         # rfd 文件弹窗、新建/打开/保存/另存为、1.5s 防抖自动保存
+│           ├── sidebar.rs          # 左侧边栏（文件树/文章列表、实时大纲、工作区搜索、拖拽调宽）
+│           ├── find_bar.rs         # 悬浮查找替换条状态机与渲染（Aa/ab/.*、单条/全部替换）
+│           ├── palette.rs          # 快速打开与命令面板（模糊子序列匹配、13 个内置命令）
+│           ├── text_field.rs       # 基于 GPUI ElementInputHandler 的通用单行输入域（含 IME）
+│           ├── crash_log.rs        # 全局 panic hook、平台日志路径解析、2 MiB 轮转落盘
+│           ├── updater.rs          # GitHub Release 解析、semver 比较、SHA256SUMS 校验与状态模型
+│           └── updater/
+│               ├── archive.rs      # zip / tar.gz 二进制提取与摘要校验
+│               ├── install.rs      # 网络请求（ureq + rustls）、原地替换、回滚与重启
+│               ├── tests.rs        # 更新器纯逻辑单测
+│               └── tests_install.rs # 替换/回滚/提取/HTTP 契约单测
 └── .github/workflows/
-    └── ci.yml                      # macOS / Windows / Linux 三端 check + test + build
+    ├── ci.yml                      # macOS / Windows / Linux 三端 check + test + build
+    └── release.yml                 # tag 触发的三端 Release 构建、资产打包、SHA256SUMS.txt 与发布
 ```
 
 **依赖有向无环图**：
