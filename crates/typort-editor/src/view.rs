@@ -134,6 +134,21 @@ pub fn live_viewport_offset(blocks: &[BlockNode], item_ix: usize) -> ByteOffset 
         .map_or(0, |block| block.range.start)
 }
 
+/// Byte offset reported for a virtualized Source list whose first visible line
+/// is `visible_start`.
+///
+/// Scroll handlers receive [`gpui::ListScrollEvent::visible_range`], whose
+/// start index can sit at (or past) the end of the buffer: an empty trailing
+/// row, or a stale range right after a document swap. Clamp to the last line
+/// (and return `0` for an empty buffer) before indexing.
+pub fn source_viewport_offset(buffer: &TextBuffer, visible_start: usize) -> ByteOffset {
+    let line_count = buffer.len_lines();
+    if line_count == 0 {
+        return 0;
+    }
+    buffer.line_range(visible_start.min(line_count - 1)).start
+}
+
 /// Pure editing state: one Rope truth source plus its derived AST/projection.
 pub struct EditorState {
     buffer: TextBuffer,
@@ -1130,30 +1145,32 @@ impl EditorView {
             this.state.set_focused(false);
             this.after_edit(cx);
         });
-        let live_list_for_scroll = live_list.clone();
+        // GPUI calls scroll handlers while holding a mutable borrow of the
+        // `ListState`'s inner state, so calling `logical_scroll_top()` here
+        // would re-enter the `RefCell` and panic. Consume the event's
+        // `visible_range.start` instead and clamp it against the block slice.
         let weak_live = cx.entity().downgrade();
-        live_list.set_scroll_handler(move |_event, _window, cx| {
+        live_list.set_scroll_handler(move |event, _window, cx| {
+            let visible_start = event.visible_range.start;
             let _ = weak_live.update(cx, |this, cx| {
                 if this.state.mode() != ViewMode::Live {
                     return;
                 }
-                let top = live_list_for_scroll.logical_scroll_top();
-                let offset = live_viewport_offset(&this.state.ast().blocks, top.item_ix);
+                let offset = live_viewport_offset(&this.state.ast().blocks, visible_start);
                 this.state.set_viewport_byte_from_scroll(offset);
                 if let Some(offset) = this.state.poll_viewport_event() {
                     cx.emit(EditorEvent::ViewportByteChanged(offset));
                 }
             });
         });
-        let source_list_for_scroll = source_list.clone();
         let weak_source = cx.entity().downgrade();
-        source_list.set_scroll_handler(move |_event, _window, cx| {
+        source_list.set_scroll_handler(move |event, _window, cx| {
+            let visible_start = event.visible_range.start;
             let _ = weak_source.update(cx, |this, cx| {
                 if this.state.mode() != ViewMode::Source {
                     return;
                 }
-                let top = source_list_for_scroll.logical_scroll_top();
-                let offset = this.state.buffer().line_range(top.item_ix).start;
+                let offset = source_viewport_offset(this.state.buffer(), visible_start);
                 this.state.set_viewport_byte_from_scroll(offset);
                 if let Some(offset) = this.state.poll_viewport_event() {
                     cx.emit(EditorEvent::ViewportByteChanged(offset));
@@ -1695,12 +1712,15 @@ impl EditorView {
 
     // ---- Action handlers -------------------------------------------------
 
-    fn toggle_source_mode(
-        &mut self,
-        _: &ToggleSourceMode,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Toggle Live Preview / Source mode from a host view (or an action
+    /// handler) without dispatching an action through the focused window.
+    ///
+    /// `ToggleSourceMode` is bound on both the workspace root and the editor
+    /// canvas; calling `focus.dispatch_action(&ToggleSourceMode, ...)` from
+    /// the workspace listener re-entered the workspace entity while it was
+    /// borrowed and panicked. Hosts call this method through `Entity::update`
+    /// and focus the canvas afterwards.
+    pub fn toggle_source_mode_view(&mut self, cx: &mut Context<Self>) {
         let from = self.state.mode();
         let (byte_offset, offset_in_item) = match from {
             ViewMode::Live => {
@@ -1710,7 +1730,7 @@ impl EditorView {
             }
             ViewMode::Source => {
                 let top = self.source_list.logical_scroll_top();
-                let byte = self.state.buffer().line_range(top.item_ix).start;
+                let byte = source_viewport_offset(self.state.buffer(), top.item_ix);
                 (byte, top.offset_in_item)
             }
         };
@@ -1752,6 +1772,15 @@ impl EditorView {
         }
         cx.emit(EditorEvent::ModeChanged(to));
         cx.notify();
+    }
+
+    fn toggle_source_mode(
+        &mut self,
+        _: &ToggleSourceMode,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_source_mode_view(cx);
     }
 
     fn on_toggle_focus_mode(
@@ -1868,7 +1897,7 @@ impl EditorView {
                 }
             }
             ContextMenuAction::ToggleSourceMode => {
-                self.toggle_source_mode(&ToggleSourceMode, window, cx);
+                self.toggle_source_mode_view(cx);
             }
             ContextMenuAction::ToggleFocusMode => {
                 self.toggle_focus_mode(cx);
@@ -2293,5 +2322,43 @@ impl Element for EditorInputElement {
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_scroll_offset_clamps_empty_and_out_of_range_starts() {
+        assert_eq!(live_viewport_offset(&[], 0), 0);
+        assert_eq!(live_viewport_offset(&[], 99), 0);
+
+        let ast = parse_document("# 标题\n\n中文段落\n\n```rust\nlet x = 1;\n```\n", 1);
+        let blocks = &ast.blocks;
+        assert!(blocks.len() > 1);
+        let last_byte = blocks.last().map_or(0, |block| block.range.start);
+        assert_eq!(live_viewport_offset(blocks, 0), blocks[0].range.start);
+        assert_eq!(live_viewport_offset(blocks, blocks.len() - 1), last_byte);
+        assert_eq!(live_viewport_offset(blocks, blocks.len()), last_byte);
+        assert_eq!(live_viewport_offset(blocks, usize::MAX), last_byte);
+    }
+
+    #[test]
+    fn source_scroll_offset_clamps_out_of_range_starts() {
+        let buffer = TextBuffer::from_str("第一行\n\nabc\n");
+        assert_eq!(source_viewport_offset(&buffer, 0), 0);
+        let last_line = buffer.len_lines() - 1;
+        let last_start = buffer.line_range(last_line).start;
+        assert_eq!(source_viewport_offset(&buffer, last_line), last_start);
+        assert_eq!(
+            source_viewport_offset(&buffer, buffer.len_lines()),
+            last_start
+        );
+        assert_eq!(source_viewport_offset(&buffer, usize::MAX), last_start);
+
+        let empty = TextBuffer::from_str("");
+        assert_eq!(source_viewport_offset(&empty, 0), 0);
+        assert_eq!(source_viewport_offset(&empty, 42), 0);
     }
 }

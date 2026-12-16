@@ -199,10 +199,10 @@ fn windows_font_stack_matches_architecture() {
     let t = TypographyTokens::for_platform(FontPlatform::Windows);
     assert_eq!(t.ui_font, "Segoe UI");
     assert_eq!(t.ui_fallback_font, "Microsoft YaHei UI");
-    assert_eq!(t.mono_font, "Cascadia Mono");
-    assert_eq!(t.mono_fallback_font, "Consolas");
+    assert_eq!(t.mono_font, "Consolas");
+    assert_eq!(t.mono_fallback_font, "Cascadia Mono");
     assert_eq!(t.ui_font_stack(), ["Segoe UI", "Microsoft YaHei UI"]);
-    assert_eq!(t.mono_font_stack(), ["Cascadia Mono", "Consolas"]);
+    assert_eq!(t.mono_font_stack(), ["Consolas", "Cascadia Mono"]);
 }
 
 #[test]

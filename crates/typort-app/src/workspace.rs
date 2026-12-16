@@ -18,10 +18,10 @@ use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Entity, EntityInputHandler, FocusHandle,
-    FontFallbacks, FontWeight, Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Rgba, Subscription, UTF16Selection,
-    Window, div, font, px, size,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, EntityInputHandler,
+    FocusHandle, FontFallbacks, FontWeight, Hsla, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Rgba, Subscription,
+    UTF16Selection, Window, div, font, px, size,
 };
 use typort_core::{FileDocument, LineEnding, TextBuffer};
 use typort_editor::{EditorEvent, EditorState, EditorView, ToggleSourceMode, ViewMode};
@@ -72,6 +72,7 @@ pub struct WorkspaceState {
     typewriter_mode: bool,
     zen_mode: bool,
     error: Option<String>,
+    notice: Option<String>,
 }
 
 impl Default for WorkspaceState {
@@ -95,6 +96,7 @@ impl WorkspaceState {
             typewriter_mode: false,
             zen_mode: false,
             error: None,
+            notice: None,
         }
     }
 
@@ -174,6 +176,22 @@ impl WorkspaceState {
         self.error.as_deref()
     }
 
+    /// Transient status-bar hint (e.g. clipboard confirmation), cleared by a
+    /// short workspace timer.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// Shows a transient status-bar hint.
+    pub fn set_notice(&mut self, message: impl Into<String>) {
+        self.notice = Some(message.into());
+    }
+
+    /// Drops the transient status-bar hint.
+    pub fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
     /// Records an edit: marks the document dirty.
     pub fn mark_changed(&mut self) {
         self.dirty = true;
@@ -200,6 +218,7 @@ impl WorkspaceState {
             self.typewriter_mode = false;
         }
         self.error = None;
+        self.notice = None;
     }
 
     /// Binds a newly created Save As file without resetting mode or line endings
@@ -253,6 +272,7 @@ impl WorkspaceState {
     /// Shows a non-fatal file error in the status bar.
     pub fn set_error(&mut self, message: impl Into<String>) {
         self.error = Some(message.into());
+        self.notice = None;
     }
 
     /// Whether autosave should be armed: associated path + dirty document.
@@ -418,6 +438,7 @@ pub struct WorkspaceView {
     palette: PaletteState,
     palette_focus: FocusHandle,
     zen_restore_sidebar: Option<bool>,
+    notice_generation: u64,
     statusbar_focus: StatusbarFocusHandles,
     titlebar_platform: TitlebarPlatform,
 }
@@ -521,6 +542,7 @@ impl WorkspaceView {
             palette: PaletteState::new(),
             palette_focus,
             zen_restore_sidebar: None,
+            notice_generation: 0,
             statusbar_focus,
             titlebar_platform: TitlebarPlatform::current(),
         };
@@ -912,9 +934,37 @@ impl WorkspaceView {
     }
 
     fn toggle_source_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.editor.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
-        focus.dispatch_action(&ToggleSourceMode, window, cx);
+        // Call the editor entity directly: `ToggleSourceMode` is bound on both
+        // the workspace root and the editor canvas, so `dispatch_action`
+        // through the focused handle re-entered the workspace listener while
+        // the entity was borrowed and panicked.
+        self.editor
+            .update(cx, |editor, cx| editor.toggle_source_mode_view(cx));
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    fn copy_crash_log_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = crate::crash_log::log_path();
+        let display = path.display().to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(display.clone()));
+        self.state
+            .set_notice(format!("崩溃日志路径已复制：{display}"));
+        self.notice_generation = self.notice_generation.wrapping_add(1);
+        let generation = self.notice_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2_600))
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.notice_generation == generation {
+                    this.state.clear_notice();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -1666,6 +1716,7 @@ impl WorkspaceView {
             PaletteCommand::FileOpen => self.open_from_dialog(window, cx),
             PaletteCommand::OpenFolder => self.open_folder_dialog(window, cx),
             PaletteCommand::FileSave => self.save_current(window, cx),
+            PaletteCommand::CopyCrashLogPath => self.copy_crash_log_path(window, cx),
         }
         cx.notify();
     }
@@ -2033,7 +2084,7 @@ impl Render for WorkspaceView {
                     theme_mode: self.state.theme_mode(),
                     stats: &self.stats,
                     stats_open: self.state.stats_open(),
-                    error: self.state.error(),
+                    error: self.state.error().or(self.state.notice()),
                     focus_mode: self.state.focus_mode(),
                     typewriter_mode: self.state.typewriter_mode(),
                 },
@@ -2666,5 +2717,111 @@ mod tests {
             overlay_dismiss_target(true, true, true),
             Some(OverlayDismiss::CommandPalette)
         );
+    }
+
+    /// Renders every Live block and Source line of `editor` and verifies the
+    /// visual spans cover each line's text on UTF-8 boundaries without panic.
+    fn assert_all_rows_render_cleanly(editor: &EditorState, theme: &ThemeTokens) {
+        let blocks = &editor.ast().blocks;
+        let projected = editor.projected();
+        assert_eq!(projected.len(), blocks.len());
+        for (index, (projected, block)) in projected.iter().zip(blocks).enumerate() {
+            let visual = typort_editor::build_block_row_visual(projected, block, theme);
+            if visual.hr {
+                // Thematic breaks draw as a horizontal rule with no text lines.
+                continue;
+            }
+            assert!(!visual.lines.is_empty(), "block {index} produced no lines");
+            for line in &visual.lines {
+                let mut cursor = 0;
+                for span in &line.spans {
+                    assert_eq!(span.range.start, cursor, "spans must stay contiguous");
+                    assert!(
+                        line.text.is_char_boundary(span.range.start)
+                            && line.text.is_char_boundary(span.range.end),
+                        "span {:?} splits a UTF-8 character in {:?}",
+                        span.range,
+                        line.text
+                    );
+                    cursor = span.range.end;
+                }
+                assert_eq!(cursor, line.text.len(), "spans must cover the whole line");
+            }
+        }
+        for line in 0..editor.buffer().len_lines() {
+            let visual = typort_editor::build_source_row_visual(editor, line, theme);
+            assert_eq!(visual.lines.len(), 1);
+            let rendered = &visual.lines[0];
+            let mut cursor = 0;
+            for span in &rendered.spans {
+                assert_eq!(span.range.start, cursor);
+                assert!(
+                    rendered.text.is_char_boundary(span.range.start)
+                        && rendered.text.is_char_boundary(span.range.end),
+                    "source line {line} span {:?} splits a UTF-8 character",
+                    span.range
+                );
+                cursor = span.range.end;
+            }
+            assert_eq!(cursor, rendered.text.len());
+        }
+    }
+
+    #[test]
+    fn replace_with_document_swap_renders_cjk_yaml_frontmatter_and_code_fences() {
+        let theme = ThemeTokens::for_mode(ThemeMode::Light);
+        let markdown = "---\ntitle: 中文标题\ntags: [前端, yaml]\n---\n\n# 标题 😀\n\n正文 **加粗** `代码` [链接](https://example.com/中文)\n\n```rust\nfn 主函数() {\n    let 文本 = \"你好，世界\";\n    // 中文注释\n}\n```\n\n- [ ] 待办事项\n- [x] 已完成\n\n> 引用块\n";
+
+        // Mirror `replace_with_document`: swap workspace state to the loaded
+        // path + line ending, then build the fresh editor from the document.
+        let mut state = WorkspaceState::new_untitled();
+        state.set_notice("旧提示");
+        state.set_loaded(PathBuf::from("笔记/中文.md"), LineEnding::CrLf);
+        assert_eq!(state.path(), Some(Path::new("笔记/中文.md")));
+        assert_eq!(state.display_name(), "中文.md");
+        assert_eq!(state.line_ending(), LineEnding::CrLf);
+        assert_eq!(state.notice(), None, "document swap drops stale hints");
+        assert!(!state.is_source_mode());
+
+        let editor = EditorState::new(markdown);
+        assert_all_rows_render_cleanly(&editor, &theme);
+        assert!(
+            editor.ast().blocks.len() > 3,
+            "frontmatter + heading + paragraph + fence + tasks + quote parse"
+        );
+
+        // Swapping to a shorter CJK document afterwards (and to an empty one)
+        // must keep every row addressable with fresh byte ranges.
+        let short_state = WorkspaceState::from_loaded(PathBuf::from("笔记/短.md"), LineEnding::Lf);
+        assert_eq!(short_state.display_name(), "短.md");
+        let short = EditorState::new("# 短\n\n中文");
+        assert_all_rows_render_cleanly(&short, &theme);
+
+        let empty_state = WorkspaceState::from_loaded(PathBuf::from("空.md"), LineEnding::Lf);
+        assert_eq!(empty_state.display_name(), "空.md");
+        let empty = EditorState::new("");
+        assert_all_rows_render_cleanly(&empty, &theme);
+    }
+
+    #[test]
+    fn notice_is_transient_and_cleared_by_document_swap_or_error() {
+        let mut state = WorkspaceState::new_untitled();
+        assert_eq!(state.notice(), None);
+        state.set_notice("崩溃日志路径已复制");
+        assert_eq!(state.notice(), Some("崩溃日志路径已复制"));
+        state.clear_notice();
+        assert_eq!(state.notice(), None);
+
+        state.set_notice("提示一");
+        state.set_error("保存失败");
+        assert_eq!(state.notice(), None, "errors replace stale notices");
+        assert_eq!(state.error(), Some("保存失败"));
+
+        state.set_notice("提示二");
+        state.set_loaded(PathBuf::from("a.md"), LineEnding::Lf);
+        assert_eq!(state.notice(), None);
+        state.set_notice("提示三");
+        state.reset_untitled();
+        assert_eq!(state.notice(), None);
     }
 }

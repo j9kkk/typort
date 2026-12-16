@@ -44,8 +44,11 @@ pub fn build_source_row_visual(
     theme: &ThemeTokens,
 ) -> RowVisual {
     let buffer = state.buffer();
+    let line_idx = line_idx.min(buffer.len_lines().saturating_sub(1));
     let lr = buffer.line_range(line_idx);
-    let text = &state.text()[lr.clone()];
+    // Defensive slicing: a stale line range or a non-boundary offset must
+    // degrade to empty text rather than panicking inside the render pass.
+    let text = state.text().get(lr.clone()).unwrap_or("");
     let line_len = text.len();
     let typo = &theme.typography;
 
@@ -90,7 +93,7 @@ pub fn build_source_row_visual(
                     && lr.end > content_range.start
                     && lr.start < content_range.end
                 {
-                    let code = &state.text()[content_range.clone()];
+                    let code = state.text().get(content_range.clone()).unwrap_or("");
                     let spans = highlight_code(code, language.as_deref());
                     let line_in_content = lr.start.max(content_range.start) - content_range.start;
                     for span in spans.iter() {
