@@ -8,6 +8,7 @@
 //! `Mod+B/I/K/1..6/0`) come from [`typort_editor::key_bindings`].
 
 mod about_dialog;
+mod app_icon;
 mod crash_log;
 mod file_ops;
 mod find_bar;

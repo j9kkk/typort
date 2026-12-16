@@ -20,6 +20,9 @@
 //! Windows it keeps `WM_NCHITTEST` from classifying them as `HTCAPTION`.
 //! Linux uses native server-side decorations for the window buttons, so it
 //! draws the menu bar slot + document title group without caption controls.
+//! Windows and Linux also draw the embedded 16×16 brand mark
+//! ([`crate::app_icon::render_brand_icon`]) at the very left, before the
+//! 「文件」 menu — macOS keeps its native traffic lights there instead.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -32,6 +35,8 @@ use gpui::{
     px,
 };
 use typort_theme::{Color, ThemeTokens};
+
+use crate::app_icon::{self, TITLEBAR_ICON_SIZE};
 
 /// Status chip shown while the canvas is in Source mode; clicking it exits
 /// back to Live Preview.
@@ -96,6 +101,9 @@ pub struct TitlebarLayout {
     pub show_window_controls: bool,
     /// Whether the Chinese menu bar slot is rendered at the left.
     pub show_menu_bar: bool,
+    /// Whether the 16×16 brand icon is drawn at the left edge, before the
+    /// menu bar (Windows/Linux; macOS keeps native traffic lights there).
+    pub show_brand_icon: bool,
     /// Whether the title group is centered instead of left-aligned.
     pub centered_title: bool,
 }
@@ -109,6 +117,7 @@ pub const fn layout_for(platform: TitlebarPlatform) -> TitlebarLayout {
             right_inset: MACOS_TRAFFIC_LIGHT_INSET,
             show_window_controls: false,
             show_menu_bar: false,
+            show_brand_icon: false,
             centered_title: true,
         },
         TitlebarPlatform::Windows => TitlebarLayout {
@@ -117,6 +126,7 @@ pub const fn layout_for(platform: TitlebarPlatform) -> TitlebarLayout {
             right_inset: 0.0,
             show_window_controls: true,
             show_menu_bar: true,
+            show_brand_icon: true,
             centered_title: false,
         },
         TitlebarPlatform::Linux => TitlebarLayout {
@@ -125,6 +135,7 @@ pub const fn layout_for(platform: TitlebarPlatform) -> TitlebarLayout {
             right_inset: 0.0,
             show_window_controls: false,
             show_menu_bar: true,
+            show_brand_icon: true,
             centered_title: false,
         },
     }
@@ -392,6 +403,16 @@ where
     let layout = layout_for(platform);
     let spacing = &theme.spacing;
     let typo = &theme.typography;
+    // Leftmost brand mark on Windows/Linux: embedded 16×16 PNG rendered
+    // before the 「文件」 menu bar (macOS reserves that edge for traffic lights).
+    let brand_icon = layout.show_brand_icon.then(|| {
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .pl(px(spacing.sm))
+            .child(app_icon::render_brand_icon(px(TITLEBAR_ICON_SIZE)))
+    });
     let menu_bar = layout
         .show_menu_bar
         .then_some(menu_bar)
@@ -542,6 +563,7 @@ where
         .when(layout.centered_title, |row| {
             row.child(div().w(px(layout.left_inset)).flex_shrink_0())
         })
+        .when_some(brand_icon, |row, brand_icon| row.child(brand_icon))
         .when_some(menu_bar, |row, menu_bar| row.child(menu_bar))
         .child(
             div()
@@ -610,6 +632,7 @@ mod tests {
         assert_eq!(layout.right_inset, MACOS_TRAFFIC_LIGHT_INSET);
         assert!(!layout.show_window_controls);
         assert!(!layout.show_menu_bar);
+        assert!(!layout.show_brand_icon);
         assert!(layout.centered_title);
     }
 
@@ -620,6 +643,7 @@ mod tests {
         assert_eq!(layout.right_inset, 0.0);
         assert!(layout.show_window_controls);
         assert!(layout.show_menu_bar);
+        assert!(layout.show_brand_icon);
         assert!(!layout.centered_title);
         assert_eq!(WINDOW_CONTROLS_WIDTH, 138.0);
     }
@@ -630,7 +654,41 @@ mod tests {
         assert_eq!(layout.left_inset, 0.0);
         assert!(!layout.show_window_controls);
         assert!(layout.show_menu_bar);
+        assert!(layout.show_brand_icon);
         assert!(!layout.centered_title);
+    }
+
+    #[test]
+    fn brand_icon_is_sixteen_pixels_left_of_the_menu_bar() {
+        assert_eq!(TITLEBAR_ICON_SIZE, 16.0);
+        assert!(
+            layout_for(TitlebarPlatform::Windows).show_brand_icon
+                && layout_for(TitlebarPlatform::Linux).show_brand_icon,
+            "Windows/Linux titlebars carry the brand mark"
+        );
+        assert!(
+            !layout_for(TitlebarPlatform::MacOs).show_brand_icon,
+            "macOS keeps native traffic lights on the left edge"
+        );
+
+        // Structural canary: the brand icon is rendered with the embedded
+        // 16×16 source and inserted before the menu bar child, so it is the
+        // leftmost element of the Windows/Linux titlebar.
+        let source = include_str!("titlebar.rs");
+        let render_at = source
+            .find("app_icon::render_brand_icon(px(TITLEBAR_ICON_SIZE))")
+            .expect("titlebar must render the embedded brand icon");
+        let brand_child = source
+            .find(".when_some(brand_icon, |row, brand_icon| row.child(brand_icon))")
+            .expect("brand icon child missing from titlebar row");
+        let menu_child = source
+            .find(".when_some(menu_bar, |row, menu_bar| row.child(menu_bar))")
+            .expect("menu bar child missing from titlebar row");
+        assert!(render_at < brand_child);
+        assert!(
+            brand_child < menu_child,
+            "brand icon must be placed before the 「文件」 menu bar"
+        );
     }
 
     #[test]

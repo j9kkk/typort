@@ -27,9 +27,19 @@ typort/
 ├── Cargo.toml                      # Workspace 根配置，统一锁定依赖版本
 ├── Cargo.lock                      # 锁定依赖版本快照
 ├── README.md                       # 项目简介、安装升级、快捷键与排障文档
+├── assets/
+│   └── icons/                      # 品牌图标集（三端程序图标 + 应用内 PNG，编译期内嵌、零运行时外部路径）
+│       ├── typort.svg              # 矢量源（Logo 母版）
+│       ├── typort.ico              # Windows 多分辨率图标（16/24/32/48/64/128/256），由 build.rs 编入 .exe
+│       ├── typort.icns             # macOS 图标集（.app 打包用）
+│       ├── typort-16.png           # 16×16 位图
+│       ├── typort-32.png           # 32×32 位图（标题栏 16×16 图标的内嵌源）
+│       ├── typort-256.png          # 256×256 位图（关于弹窗 48×48 图标的内嵌源）
+│       └── typort-1024.png         # 1024×1024 母版位图
 ├── docs/
 │   ├── ARCHITECTURE.md             # 本架构与接口契约
 │   ├── BUILD_ENV.md                # 受限构建主机的容器化编译与验证分层
+│   ├── ICON_DESIGN.md              # 品牌图标设计规格与导出尺寸
 │   └── ROADMAP.md                  # M1-M4 分期路线图与验收标准
 ├── crates/
 │   ├── typort-core/                # 纯 Rust 核心引擎（零 gpui 依赖，100% 无头单测）
@@ -46,7 +56,8 @@ typort/
 │   │   │   └── workspace_fs.rs     # Markdown 工作区文件树扫描与跨文件搜索
 │   │   └── tests/
 │   │       ├── core_engine.rs      # M1 文档核心引擎无头测试
-│   │       └── m2_core.rs          # M2 搜索、工作区与智能编辑无头测试
+│   │       ├── m2_core.rs          # M2 搜索、工作区与智能编辑无头测试
+│   │       └── smart_fence.rs      # 反引号成对补全与围栏代码块 Enter/Backspace/光标映射回归
 │   ├── typort-theme/               # 全局语义色板与排版 Token（仅轻量基础类型，可被 UI 消费）
 │   │   ├── src/
 │   │   │   ├── lib.rs              # ThemeMode, ThemeTokens, TypographyTokens, SpacingTokens
@@ -56,21 +67,44 @@ typort/
 │   │       └── theme_tokens.rs     # 主题 Token 与对比度/焦点环不变量测试
 │   ├── typort-editor/              # GPUI 编辑画布（依赖 typort-core + typort-theme + gpui）
 │   │   ├── src/
-│   │   │   ├── lib.rs
+│   │   │   ├── lib.rs              # 公共导出
 │   │   │   ├── view.rs             # EditorView（ViewMode::Live | ViewMode::Source）+ 虚拟列表 + 写作模式/搜索高亮
 │   │   │   ├── block_render.rs     # 块级 Live Preview 渲染器（Heading/Para/Quote/List/Code/Hr）+ 专注模式淡化
+│   │   │   ├── code_block.rs       # 围栏代码块渲染（独立顶部信息条 CodeBlockHeader + 软换行代码体）
 │   │   │   ├── source_render.rs    # 源码模式渲染器（行号 + Markdown 语法着色）
+│   │   │   ├── wrapped_row.rs      # 软换行行元素 RowElement（shape_text + LayoutCache + 光标/命中几何）
+│   │   │   ├── wrapped_text.rs     # 软换行文本布局（VisualLine → WrappedLine/WrappedTextLine 字节-坐标映射）
 │   │   │   ├── highlight.rs        # 代码块高亮（syntect OnceLock 单例缓存）
 │   │   │   ├── input.rs            # GPUI EntityInputHandler（中文 IME、选区、鼠标命中、UTF-8/UTF-16 转换）
 │   │   │   ├── actions.rs          # GPUI Actions 定义与平台键位（ToggleSourceMode/Format/Undo/Redo/Focus/Typewriter 等）
+│   │   │   ├── format_cmds.rs      # 段落/格式命令的纯 Rust 编辑计划（不依赖 GPUI，可从缓冲区与 AST 推导）
 │   │   │   └── context_menu.rs     # 画布右键上下文菜单（格式、剪贴板、源码/专注/打字机模式）
 │   │   └── tests/
-│   │       └── editor_logic.rs     # 编辑器纯逻辑测试
-│   └── typort-app/                 # 桌面入口二进制（依赖 typort-editor + typort-theme + typort-core）
+│   │       ├── editor_logic.rs     # 编辑器纯逻辑测试
+│   │       ├── editor_fence.rs     # 围栏代码块输入路径回归（issue #5）
+│   │       ├── format_cmds.rs      # 段落/格式/剪贴板命令的编辑计划测试
+│   │       ├── wrap_layout.rs      # 软换行宽度与代码块信息条契约集成测试
+│   │       └── wrapped_text_layout.rs # 软换行纯逻辑测试（字节/坐标映射、CJK 断行、行高、装饰文本段）
+│   └── typort-app/                 # 桌面入口二进制（依赖 typort-editor + typort-theme + typort-core + assets/icons）
+│       ├── build.rs                # 仅 Windows 目标：winresource 将 assets/icons/typort.ico 编入 .exe 资源表
 │       └── src/
 │           ├── main.rs             # gpui_platform::application() 启动、系统菜单与全局键位绑定
 │           ├── workspace.rs        # WorkspaceView（标题栏 + 侧边栏 + 编辑区 + 底栏 + 浮层与文档状态）
-│           ├── titlebar.rs         # 极简标题栏（Windows/macOS 原生窗口控制适配、脏标记、源码模式芯片）
+│           ├── workspace_menu.rs   # 菜单栏事件转发与菜单/帮助/更新动作处理（workspace 子模块）
+│           ├── titlebar.rs         # 极简标题栏（Windows/macOS 原生窗口控制适配、品牌图标位、脏标记、源码模式芯片）
+│           ├── app_icon.rs         # 内嵌品牌图标（include_bytes! 32/256 PNG）+ render_brand_icon(size)
+│           ├── about_dialog.rs     # 「关于 Typort」弹窗（48×48 品牌图标、版本/仓库/日志目录/检查更新）
+│           ├── menu_spec.rs        # 中文菜单单一真相源（macOS 原生菜单与 Windows/Linux 下拉共用的静态规格）
+│           ├── menu_native.rs      # 由 menu_spec 生成的 GPUI 原生系统菜单适配
+│           ├── menu_route.rs       # 菜单命令的焦点路由分类（编辑器自持命令先归位焦点再派发）
+│           ├── menu_bar.rs         # Windows/Linux 标题栏内菜单栏与下拉面板状态机/渲染
+│           ├── menu_spec_tests.rs  # 菜单规格与 GPUI 菜单映射测试
+│           ├── menu_bar_tests.rs   # 菜单栏下拉状态机测试
+│           ├── menu_native_tests.rs # 原生菜单适配测试
+│           ├── help_docs.rs        # 内置中文帮助手册（Markdown 虚拟文档，无磁盘路径）
+│           ├── recent_files.rs     # 「文件 → 最近文件」持久化存储（recent_files.toml）
+│           ├── recent_files/
+│           │   └── parser.rs       # recent_files.toml 顶层 files 数组的严格 TOML 解析
 │           ├── statusbar.rs        # 极简底栏（源码切换、字数/选区统计浮层、写作模式徽标、更新徽标）
 │           ├── file_ops.rs         # rfd 文件弹窗、新建/打开/保存/另存为、1.5s 防抖自动保存
 │           ├── sidebar.rs          # 左侧边栏（文件树/文章列表、实时大纲、工作区搜索、拖拽调宽）
@@ -91,6 +125,7 @@ typort/
 
 **依赖有向无环图**：
 `typort-app` → `typort-editor` → (`typort-core`, `typort-theme`)。`typort-core` 不依赖任何 GUI crate。
+`typort-app` 另外在编译期内嵌 `assets/icons/`：`app_icon.rs` 用 `include_bytes!` 内嵌 32/256 PNG（标题栏 16×16 与关于弹窗 48×48），`build.rs` 仅在 Windows 目标下用 `winresource` 把 `typort.ico` 编入 `.exe` 资源表（其余目标零额外依赖）。运行时不存在任何外部图标路径依赖。
 
 ---
 
