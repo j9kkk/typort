@@ -10,6 +10,7 @@ use gpui::{Context, Window};
 
 use super::WorkspaceView;
 use crate::menu_bar::MenuBarEvent;
+use crate::menu_route;
 use crate::menu_spec::{MenuCommand, OpenRecentFile};
 use crate::sidebar::SidebarTab;
 use crate::{OpenLogDir, OpenMarkdownGuide, OpenShortcutsGuide, ShowAbout, ShowOutline};
@@ -28,7 +29,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.on_menu_bar_event(MenuBarEvent::Dismiss, cx);
-        if command.requires_editor_focus() {
+        if menu_route::requires_editor_focus(&command) {
             self.focus_editor(window, cx);
         }
         window.dispatch_action(command.to_gpui_action(), cx);

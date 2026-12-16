@@ -12,6 +12,7 @@ mod file_ops;
 mod find_bar;
 mod menu_bar;
 mod menu_native;
+mod menu_route;
 mod menu_spec;
 mod palette;
 mod sidebar;
